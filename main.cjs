@@ -394,6 +394,7 @@ const DEFAULT_CONFIG = {
         // 1.8.1 逐字染色：默认关（1.5.0 那次默认开启的直接后果是「没词级时间的歌看起来像坏了」）。
         followThemeColor: true,
         emotionColoring: true,
+        emotionCharMatch: true,
         karaoke: false,
         karaokeSmooth: true,
         sungColor: '#7dd3fc',
@@ -460,6 +461,7 @@ const normalizeConfig = (raw) => {
     // 1.8.1 逐字染色：开关默认关；平滑过渡与主题色/情绪词默认开；已唱色只认 #rrggbb；未唱透明度夹在 0.2–1。
     config.shared.followThemeColor = sharedSource.followThemeColor !== false;
     config.shared.emotionColoring = sharedSource.emotionColoring !== false;
+    config.shared.emotionCharMatch = sharedSource.emotionCharMatch !== false;
     config.shared.karaoke = sharedSource.karaoke === true;
     config.shared.karaokeSmooth = sharedSource.karaokeSmooth !== false;
     if (typeof sharedSource.sungColor === 'string') {
@@ -775,6 +777,7 @@ const resolveTokenWordColor = (token, theme) => {
     const trimmed = String(token).trim();
     if (!trimmed) return '';
     const isCjk = CJK_RE.test(trimmed);
+    if (isCjk && config.shared.emotionCharMatch === false) return '';
     const normTok = isCjk ? '' : normWordToken(trimmed);
     if (!isCjk && !normTok) return '';
     for (const entry of list) {
@@ -799,8 +802,17 @@ const renderEmotionPlainText = (container, text, theme) => {
         return;
     }
     const matches = findWordColorMatches(text, theme);
+    const charFallback = config.shared.emotionCharMatch !== false;
+    if (!charFallback && matches.length === 0) {
+        container.textContent = text;
+        return;
+    }
     const appendWithTokenFallback = (segment) => {
         if (!segment) return;
+        if (!charFallback) {
+            container.appendChild(document.createTextNode(segment));
+            return;
+        }
         let buf = '';
         const flush = () => {
             if (buf) {
@@ -1715,7 +1727,7 @@ const renderKaraokeLine = (line, payload, receivedAt) => {
         return false;
     }
     const wcSig = config.shared.emotionColoring !== false && payload && payload.theme && Array.isArray(payload.theme.wordColors)
-        ? payload.theme.wordColors.map((w) => w.word + ':' + w.color).join(',')
+        ? (config.shared.emotionCharMatch !== false ? 'c1|' : 'c0|') + payload.theme.wordColors.map((w) => w.word + ':' + w.color).join(',')
         : '';
     const key = String(line.text || '') + '|' + words.map((word) => word.startTime).join(',') + '|' + wcSig;
     // 1.8.9：span 被别的路径（显示握手清字、重新渲染）摘出 DOM 后，key 还是同一个，
@@ -3031,7 +3043,7 @@ let lastVolumeSent = null;
 // 1.9.1：手输音量期间不接收回推帧的音量覆盖。
 let volumeEditing = false;
 let popupLayout = 'text';
-let config = { shared: { popupFontSize: ${POPUP_FONT_SIZE_DEFAULT}, popupColor: '#eaf6ff', fontMode: 'system', followThemeColor: true, emotionColoring: true, karaoke: false, karaokeSmooth: true, sungColor: '#7dd3fc', unsungOpacity: 0.55 } };
+let config = { shared: { popupFontSize: ${POPUP_FONT_SIZE_DEFAULT}, popupColor: '#eaf6ff', fontMode: 'system', followThemeColor: true, emotionColoring: true, emotionCharMatch: true, karaoke: false, karaokeSmooth: true, sungColor: '#7dd3fc', unsungOpacity: 0.55 } };
 const POPUP_SYSTEM_FONT_STACK = "'Microsoft YaHei UI', 'PingFang SC', 'Noto Sans CJK SC', system-ui, sans-serif";
 ${WORD_COLORING_SCRIPT}
 const resolvePopupThemeColors = (theme) => {
@@ -3096,6 +3108,7 @@ const applyConfig = (next) => {
             fontMode: shared.fontMode === 'theme' ? 'theme' : 'system',
             followThemeColor: shared.followThemeColor !== false,
             emotionColoring: shared.emotionColoring !== false,
+            emotionCharMatch: shared.emotionCharMatch !== false,
             // 1.8.1：逐字染色沿用同一套设置（两个窗口一起生效）。
             karaoke: shared.karaoke === true,
             karaokeSmooth: shared.karaokeSmooth !== false,

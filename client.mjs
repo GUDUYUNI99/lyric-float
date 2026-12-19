@@ -1527,6 +1527,17 @@ const buildSettingsSection = () => ({
             defaultValue: true,
         },
         {
+            key: 'emotionCharMatch',
+            type: 'boolean',
+            label: L('逐字包含匹配情绪词', 'Per-character emotion word matching'),
+            description: L(
+                '开启后除整词匹配外，当主题 wordColors 中任意词包含当前中日韩单字时也会高亮该字（对应 Classic / Partita / Cadenza 风格）；关闭则仅做整词精确匹配（对应 Monet / Lattice / Pendolo 等舞台）。',
+                'Also highlights a CJK character whenever any theme wordColors entry contains it (Classic/Partita/Cadenza style); turn off for exact whole-word matching only (Monet/Lattice/Pendolo style).',
+            ),
+            group: L('通用', 'Shared'),
+            defaultValue: true,
+        },
+        {
             key: 'karaoke',
             type: 'boolean',
             label: L('逐字染色', 'Word-by-word coloring'),
@@ -1739,6 +1750,7 @@ const readConfigFromHandle = (handle) => {
             // 1.8.1 逐字染色：默认关，只有明确 true 才开；平滑过渡与主题色/情绪词默认开，只有明确 false 才关。
             followThemeColor: values.followThemeColor !== false,
             emotionColoring: values.emotionColoring !== false,
+            emotionCharMatch: values.emotionCharMatch !== false,
             karaoke: values.karaoke === true,
             karaokeSmooth: values.karaokeSmooth !== false,
             showInterlude: values.showInterlude !== false,
