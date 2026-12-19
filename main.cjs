@@ -1868,7 +1868,7 @@ const lyricTextOf = (payload) => {
     const status = payload && payload.lineStatus;
     const hasSong = Boolean(payload && payload.song);
     const notStopped = Boolean(payload) && payload.state !== 'stopped';
-    if (hasSong && notStopped && status === 'none') return NO_LYRIC_TEXT;
+    if (hasSong && notStopped && status === 'none') return '';
     if (hasSong && status === 'upcoming') return UPCOMING_TEXT;
     return typeof line.text === 'string' ? line.text : WAITING_TEXT;
 };
@@ -2914,7 +2914,7 @@ const lyricTextOf = (payload) => {
     const status = typeof payload.lineStatus === 'string' ? payload.lineStatus : '';
     const hasSong = Boolean(payload.song);
     const stopped = payload.state === 'stopped';
-    if (hasSong && !stopped && status === 'none') return NO_LYRIC_TEXT;
+    if (hasSong && !stopped && status === 'none') return '';
     if (hasSong && !stopped && status === 'upcoming' && text === '') return UPCOMING_TEXT;
     if (hasSong && !stopped && status === 'upcoming' && text === WAITING_TEXT) return UPCOMING_TEXT;
     return text || WAITING_TEXT;
