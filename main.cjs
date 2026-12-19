@@ -1001,11 +1001,15 @@ const WIDGET_HTML = `<!DOCTYPE html>
     .word.is-sweeping::after {
         content: attr(data-text);
         position: absolute;
-        inset: 0;
+        inset: -6px -4px;
+        padding: 6px 4px;
+        box-sizing: border-box;
         white-space: pre;
         pointer-events: none;
         color: var(--word-sung-color, var(--sung-color, #7dd3fc));
-        text-shadow: none;
+        text-shadow:
+            0 1px 2px rgba(0, 0, 0, calc(0.9 * (1 - var(--unsung-opacity, 0.55)))),
+            0 2px 12px rgba(0, 0, 0, calc(0.6 * (1 - var(--unsung-opacity, 0.55))));
         -webkit-mask-image: linear-gradient(90deg, #000 0%, #000 calc(var(--p, 0%) - 14%), transparent calc(var(--p, 0%) + 14%), transparent 100%);
         mask-image: linear-gradient(90deg, #000 0%, #000 calc(var(--p, 0%) - 14%), transparent calc(var(--p, 0%) + 14%), transparent 100%);
     }
@@ -2809,11 +2813,13 @@ body[data-karaoke-smooth="false"] .word {
 .word.is-sweeping::after {
     content: attr(data-text);
     position: absolute;
-    inset: 0;
+    inset: -6px -4px;
+    padding: 6px 4px;
+    box-sizing: border-box;
     white-space: pre;
     pointer-events: none;
     color: var(--word-sung-color, var(--sung-color, #7dd3fc));
-    text-shadow: none;
+    text-shadow: 0 1px 4px rgba(0, 0, 0, calc(0.72 * (1 - var(--unsung-opacity, 0.55))));
     -webkit-mask-image: linear-gradient(90deg, #000 0%, #000 calc(var(--p, 0%) - 14%), transparent calc(var(--p, 0%) + 14%), transparent 100%);
     mask-image: linear-gradient(90deg, #000 0%, #000 calc(var(--p, 0%) - 14%), transparent calc(var(--p, 0%) + 14%), transparent 100%);
 }
