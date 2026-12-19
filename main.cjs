@@ -973,8 +973,9 @@ const WIDGET_HTML = `<!DOCTYPE html>
         font: inherit;
         will-change: transform;
     }
-    /* 1.8.1 逐字染色：底层保持原生 text-shadow，扫过阶段由 ::after + mask-image 平滑叠加已唱色，
-       彻底避免 filter: drop-shadow 垫在半透明字下导致的瞬间变深。 */
+    /* 1.8.1 逐字染色：平滑模式下底层 .word 在三态间保持一致的单层原生阴影，
+       ::after 全程 text-shadow: none，is-sweeping 扫到 100% 后 is-sung 保留同层 ::after（仅撤 mask），
+       确保扫过中与扫完后像素级一致，不额外加阴影、也不出现描边/阴影跳变。 */
     .word {
         position: relative;
         display: inline-block;
@@ -986,32 +987,34 @@ const WIDGET_HTML = `<!DOCTYPE html>
         transition: color 0.1s linear;
     }
     .word.is-unsung,
-    .word.is-sweeping {
+    .word.is-sweeping,
+    .word.is-sung {
         color: color-mix(in srgb, var(--lyric-color, #ffffff) calc(var(--unsung-opacity, 0.55) * 100%), transparent);
         opacity: 1;
     }
-    .word.is-sung {
+    body[data-karaoke-smooth="false"] .word.is-sung {
         color: var(--word-sung-color, var(--sung-color, #7dd3fc));
-        opacity: 1;
     }
     .emotion-word {
         color: var(--emotion-color, var(--lyric-color, #ffffff));
         transition: color 0.45s ease;
     }
-    .word.is-sweeping::after {
+    .word.is-sweeping::after,
+    .word.is-sung::after {
         content: attr(data-text);
         position: absolute;
-        inset: -6px -4px;
-        padding: 6px 4px;
-        box-sizing: border-box;
+        inset: 0;
         white-space: pre;
         pointer-events: none;
         color: var(--word-sung-color, var(--sung-color, #7dd3fc));
-        text-shadow:
-            0 1px 2px rgba(0, 0, 0, calc(0.9 * (1 - var(--unsung-opacity, 0.55)))),
-            0 2px 12px rgba(0, 0, 0, calc(0.6 * (1 - var(--unsung-opacity, 0.55))));
+        text-shadow: none;
+    }
+    .word.is-sweeping::after {
         -webkit-mask-image: linear-gradient(90deg, #000 0%, #000 calc(var(--p, 0%) - 14%), transparent calc(var(--p, 0%) + 14%), transparent 100%);
         mask-image: linear-gradient(90deg, #000 0%, #000 calc(var(--p, 0%) - 14%), transparent calc(var(--p, 0%) + 14%), transparent 100%);
+    }
+    body[data-karaoke-smooth="false"] .word.is-sung::after {
+        content: none;
     }
     /* 滚动中改成左对齐：从句子开头读起，滚到最后一段时刚好停在眼眶里。
        已经滚到底（is-scrolled-end）就交还给居中，免得滚动结束那一刻文字突然跳一下。 */
@@ -2792,7 +2795,7 @@ body[data-desktop="true"] .topbar { visibility: hidden; }
  * 等这一句唱完才回正中」。译文不参与横向滚动，这里显式拉回居中。
  */
 .row.current.is-scrolling .row-sub { text-align: center; }
-/* 1.8.1 逐字染色：底层保持原生阴影，扫过阶段由 ::after + mask-image 平滑叠加已唱色，无变深闪烁。 */
+/* 1.8.1 逐字染色：平滑模式下底层 .word 全程保持一致的单层原生阴影，::after 全程无额外阴影且在 is-sung 保留，零跳变。 */
 .word {
     position: relative;
     display: inline-block;
@@ -2804,24 +2807,29 @@ body[data-karaoke-smooth="false"] .word {
     transition: color 0.1s linear;
 }
 .word.is-unsung,
-.word.is-sweeping {
+.word.is-sweeping,
+.word.is-sung {
     color: color-mix(in srgb, var(--popup-color, #eaf6ff) calc(var(--unsung-opacity, 0.55) * 100%), transparent);
     opacity: 1;
 }
-.word.is-sung { color: var(--word-sung-color, var(--sung-color, #7dd3fc)); opacity: 1; }
+body[data-karaoke-smooth="false"] .word.is-sung { color: var(--word-sung-color, var(--sung-color, #7dd3fc)); }
 .emotion-word { color: var(--emotion-color, var(--popup-color, #eaf6ff)); transition: color 0.45s ease; }
-.word.is-sweeping::after {
+.word.is-sweeping::after,
+.word.is-sung::after {
     content: attr(data-text);
     position: absolute;
-    inset: -6px -4px;
-    padding: 6px 4px;
-    box-sizing: border-box;
+    inset: 0;
     white-space: pre;
     pointer-events: none;
     color: var(--word-sung-color, var(--sung-color, #7dd3fc));
-    text-shadow: 0 1px 4px rgba(0, 0, 0, calc(0.72 * (1 - var(--unsung-opacity, 0.55))));
+    text-shadow: none;
+}
+.word.is-sweeping::after {
     -webkit-mask-image: linear-gradient(90deg, #000 0%, #000 calc(var(--p, 0%) - 14%), transparent calc(var(--p, 0%) + 14%), transparent 100%);
     mask-image: linear-gradient(90deg, #000 0%, #000 calc(var(--p, 0%) - 14%), transparent calc(var(--p, 0%) + 14%), transparent 100%);
+}
+body[data-karaoke-smooth="false"] .word.is-sung::after {
+    content: none;
 }
 
 /* 桌面模式（点击穿透）下唯一可点的「退出」键：默认隐藏，光标压上来才亮。 */
