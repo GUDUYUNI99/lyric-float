@@ -484,21 +484,227 @@ const readLine = (folium, lines, index, time) => {
     };
 };
 
+const quoteFontFamily = (name) => {
+    const trimmed = String(name || '').trim();
+    if (!trimmed) return '';
+    if (/^['"].*['"]$/.test(trimmed) || trimmed.includes(',')) return trimmed;
+    return "'" + trimmed.replace(/\\/g, '\\\\').replace(/'/g, "\\'") + "'";
+};
+
 /**
- * 主题色与字体；fontStack 由宿主解析好，主进程可以直接写进 CSS 的 font-family。
- * theme 为 null（还没收到 theme.changed）时返回 null，由主进程用默认样式兜底。
+ * 读取 Folia 在 localStorage 中保存的歌词/界面自定义字体（如 {"source":"system","family":"Xiaolai"}）。
+ * 优先匹配含 lyric + font 的键，其次匹配其他含 font 且带 family 字段的 JSON 配置。
+ */
+const readFoliaCustomFont = () => {
+    if (typeof localStorage === 'undefined') return '';
+    try {
+        let fallbackFamily = '';
+        for (let i = 0; i < localStorage.length; i += 1) {
+            const key = localStorage.key(i);
+            if (!key || !/font/i.test(key)) continue;
+            const raw = localStorage.getItem(key);
+            if (!raw || raw[0] !== '{') continue;
+            try {
+                const parsed = JSON.parse(raw);
+                const family = parsed && typeof parsed.family === 'string' ? parsed.family.trim() : '';
+                if (!family) continue;
+                if (/lyric/i.test(key)) return quoteFontFamily(family);
+                if (!fallbackFamily) fallbackFamily = quoteFontFamily(family);
+            } catch (error) {
+                // 忽略非 JSON 值
+            }
+        }
+        return fallbackFamily;
+    } catch (error) {
+        return '';
+    }
+};
+
+const DOM_FONT_CACHE_MS = 1000;
+let cachedDomFontStack = '';
+let cachedDomFontAt = 0;
+
+const invalidateDomFontCache = () => {
+    cachedDomFontAt = 0;
+};
+
+/**
+ * 直接从 Folia 主渲染进程读取当前实际生效的字体栈（带 1s 节流缓存，避免 100ms 轮询重复遍历存储与样式）：
+ * 1. 先查 localStorage 中 Folia 歌词自定义字体（如小赖字体 Xiaolai）；
+ * 2. 再查 :root 字体 CSS 变量（排除 color/size/weight 等非字体族变量）；
+ * 3. 最后回退读 body / #root / :root 的计算 font-family。
+ */
+const readDomFontStack = () => {
+    const now = Date.now();
+    if (cachedDomFontAt > 0 && now - cachedDomFontAt < DOM_FONT_CACHE_MS) {
+        return cachedDomFontStack;
+    }
+    const customFont = readFoliaCustomFont();
+    let domFont = '';
+    if (typeof document !== 'undefined' && typeof getComputedStyle === 'function') {
+        const root = document.documentElement;
+        const body = document.body;
+        if (root && root.style && root.style.length > 0) {
+            for (let i = 0; i < root.style.length; i += 1) {
+                const prop = root.style[i];
+                if (prop && prop.startsWith('--') && /font/i.test(prop) && !/size|weight|style|feature|stretch|variant|color|height|spacing/i.test(prop)) {
+                    const val = (root.style.getPropertyValue(prop) || '').trim();
+                    if (val && !val.startsWith('#') && !/^\d/.test(val)) {
+                        domFont = val;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!domFont && root) {
+            const rootStyle = getComputedStyle(root);
+            for (const prop of [
+                '--lyric-font-family',
+                '--lyrics-font-family',
+                '--font-lyric',
+                '--theme-font-family',
+                '--app-font-family',
+                '--custom-font-family',
+                '--font-family',
+            ]) {
+                const val = (rootStyle.getPropertyValue(prop) || '').trim();
+                if (val && !val.startsWith('#') && !/^\d/.test(val)) {
+                    domFont = val;
+                    break;
+                }
+            }
+        }
+        if (!domFont) {
+            for (const el of [body, document.getElementById('root'), root]) {
+                if (!el) continue;
+                const ff = (getComputedStyle(el).fontFamily || '').trim();
+                if (ff) {
+                    domFont = ff;
+                    break;
+                }
+            }
+        }
+    }
+    const result = customFont && domFont && !domFont.toLowerCase().includes(customFont.replace(/^['"]|['"]$/g, '').toLowerCase())
+        ? customFont + ', ' + domFont
+        : (customFont || domFont);
+    cachedDomFontStack = result;
+    cachedDomFontAt = now;
+    return result;
+};
+
+const normalizeHexColor = (value) => {
+    if (typeof value !== 'string') return '';
+    const trimmed = value.trim();
+    if (/^#[0-9a-f]{6}$/i.test(trimmed)) return trimmed.toLowerCase();
+    if (/^#[0-9a-f]{3}$/i.test(trimmed)) {
+        return ('#' + trimmed[1] + trimmed[1] + trimmed[2] + trimmed[2] + trimmed[3] + trimmed[3]).toLowerCase();
+    }
+    const rgb = trimmed.match(/^rgba?\(\s*(\d{1,3})\s*[,\s]\s*(\d{1,3})\s*[,\s]\s*(\d{1,3})/i);
+    if (rgb) {
+        const toHex = (n) => Math.max(0, Math.min(255, Number(n))).toString(16).padStart(2, '0');
+        return '#' + toHex(rgb[1]) + toHex(rgb[2]) + toHex(rgb[3]);
+    }
+    return '';
+};
+
+const normalizeWordColors = (list) => {
+    if (!Array.isArray(list) || list.length === 0) return [];
+    const out = [];
+    for (const item of list) {
+        if (!item || typeof item !== 'object') continue;
+        const word = typeof item.word === 'string' ? item.word.trim() : '';
+        const color = normalizeHexColor(item.color);
+        if (word && color) out.push({ word, color });
+    }
+    return out;
+};
+
+/**
+ * 冷启动尚未收到 theme.changed 时，从 localStorage（custom_dual_theme）与 :root CSS 变量
+ * 读取当前主题的 primaryColor / accentColor / secondaryColor / backgroundColor / wordColors。
+ */
+const readFallbackThemeColors = () => {
+    const out = { primaryColor: '', accentColor: '', secondaryColor: '', backgroundColor: '', wordColors: [], isDaylight: false };
+    if (typeof localStorage !== 'undefined') {
+        try {
+            const rawDual = localStorage.getItem('custom_dual_theme');
+            if (rawDual && rawDual[0] === '{') {
+                const dual = JSON.parse(rawDual);
+                const isLight = typeof document !== 'undefined'
+                    && (document.documentElement.classList.contains('light')
+                        || document.documentElement.dataset.theme === 'light');
+                const branch = (isLight ? dual.light : dual.dark) || dual.dark || dual.light;
+                if (branch && typeof branch === 'object') {
+                    out.primaryColor = normalizeHexColor(branch.primaryColor);
+                    out.accentColor = normalizeHexColor(branch.accentColor);
+                    out.secondaryColor = normalizeHexColor(branch.secondaryColor);
+                    out.backgroundColor = normalizeHexColor(branch.backgroundColor);
+                    out.wordColors = normalizeWordColors(branch.wordColors);
+                    out.isDaylight = Boolean(isLight);
+                }
+            }
+        } catch (error) {
+            // 忽略存储读取异常
+        }
+    }
+    if (typeof document !== 'undefined' && typeof getComputedStyle === 'function') {
+        const root = document.documentElement;
+        if (root) {
+            const rs = getComputedStyle(root);
+            const pick = (props) => {
+                for (const p of props) {
+                    const hex = normalizeHexColor(rs.getPropertyValue(p));
+                    if (hex) return hex;
+                }
+                return '';
+            };
+            if (!out.accentColor) out.accentColor = pick(['--theme-accent', '--accent-color', '--color-accent', '--accent', '--primary-accent']);
+            if (!out.primaryColor) out.primaryColor = pick(['--theme-primary', '--primary-color', '--color-primary', '--text-primary']);
+            if (!out.secondaryColor) out.secondaryColor = pick(['--theme-secondary', '--secondary-color', '--color-secondary', '--text-secondary']);
+            if (!out.backgroundColor) out.backgroundColor = pick(['--theme-background', '--background-color', '--bg-primary']);
+        }
+    }
+    return out;
+};
+
+/**
+ * 主题色与字体；优先合并 Folia 实际渲染字体栈与宿主 resolveFontStack，
+ * 并透传主题的 wordColors（情绪词配色表）。已有缓存主题时跳过 DOM/存储兜底扫描。
  */
 const readTheme = (folium, theme) => {
-    if (!theme) return null;
+    const domStack = readDomFontStack();
+    const resolvedStack = theme && folium.theme && typeof folium.theme.resolveFontStack === 'function'
+        ? String(folium.theme.resolveFontStack(theme) || '').trim()
+        : '';
+    const fontStack = domStack
+        ? (resolvedStack && !domStack.includes(resolvedStack) ? domStack + ', ' + resolvedStack : domStack)
+        : resolvedStack;
+    const rawPrimary = normalizeHexColor(theme && theme.primaryColor);
+    const rawAccent = normalizeHexColor(theme && theme.accentColor);
+    const rawSecondary = normalizeHexColor(theme && theme.secondaryColor);
+    const rawBackground = normalizeHexColor(theme && theme.backgroundColor);
+    const themeWordColors = normalizeWordColors(theme && theme.wordColors);
+    const needFallback = !theme || (!rawPrimary && !rawAccent);
+    const fallback = needFallback
+        ? readFallbackThemeColors()
+        : { primaryColor: '', accentColor: '', secondaryColor: '', backgroundColor: '', wordColors: [], isDaylight: false };
+    const primaryColor = rawPrimary || fallback.primaryColor;
+    const accentColor = rawAccent || fallback.accentColor;
+    const secondaryColor = rawSecondary || fallback.secondaryColor;
+    const backgroundColor = rawBackground || fallback.backgroundColor;
+    const wordColors = themeWordColors.length > 0 ? themeWordColors : fallback.wordColors;
+    if (!theme && !fontStack && !primaryColor && !accentColor && wordColors.length === 0) return null;
     return {
-        name: theme.name,
-        isDaylight: theme.isDaylight,
-        backgroundColor: theme.backgroundColor,
-        primaryColor: theme.primaryColor,
-        accentColor: theme.accentColor,
-        secondaryColor: theme.secondaryColor,
-        fontStyle: theme.fontStyle,
-        fontStack: folium.theme.resolveFontStack(theme),
+        name: theme ? theme.name : undefined,
+        isDaylight: theme ? Boolean(theme.isDaylight) : fallback.isDaylight,
+        backgroundColor: backgroundColor || undefined,
+        primaryColor: primaryColor || undefined,
+        accentColor: accentColor || undefined,
+        secondaryColor: secondaryColor || undefined,
+        wordColors: wordColors.length > 0 ? wordColors : undefined,
+        fontStyle: theme ? theme.fontStyle : undefined,
+        fontStack,
     };
 };
 
@@ -731,9 +937,41 @@ const handleAction = (folium, message) => {
  * 同步引擎：activate 级创建一次，靠 folium.every 轮询 + 宿主事件驱动。
  * 没有任何 mount 上下文，行号全部由播放位置与歌词 startTime / endTime 自行比对。
  */
+const LAST_THEME_STORAGE_KEY = 'lyric-float:last-theme';
+
+const saveCachedTheme = (theme) => {
+    if (!theme || typeof theme !== 'object' || typeof localStorage === 'undefined') return;
+    try {
+        localStorage.setItem(LAST_THEME_STORAGE_KEY, JSON.stringify({
+            name: theme.name,
+            isDaylight: Boolean(theme.isDaylight),
+            backgroundColor: theme.backgroundColor,
+            primaryColor: theme.primaryColor,
+            accentColor: theme.accentColor,
+            secondaryColor: theme.secondaryColor,
+            fontStyle: theme.fontStyle,
+            wordColors: Array.isArray(theme.wordColors) ? theme.wordColors : undefined,
+        }));
+    } catch (error) {
+        // 忽略存储写入异常
+    }
+};
+
+const loadCachedTheme = () => {
+    if (typeof localStorage === 'undefined') return null;
+    try {
+        const raw = localStorage.getItem(LAST_THEME_STORAGE_KEY);
+        if (!raw || raw[0] !== '{') return null;
+        const parsed = JSON.parse(raw);
+        return parsed && typeof parsed === 'object' ? parsed : null;
+    } catch (error) {
+        return null;
+    }
+};
+
 const createSyncEngine = (folium) => {
     const session = createPlaySession();
-    let cachedTheme = null; // 宿主没有全局主题接口：最近一次从 theme.changed 拿到的主题
+    let cachedTheme = loadCachedTheme(); // 冷启动/停用重开时先恢复上次生效的完整主题（含 AI 主题与 wordColors）
     let lastSentKey = '';
     let reportedFailure = false;
     // 宿主播放服务由主窗口 App 挂载后才注册（src/mods/runtime/hostActions.ts），激活时往往还没有；
@@ -948,7 +1186,11 @@ const createSyncEngine = (folium) => {
             folium.events.on('lyrics.loaded', () => syncData()),
             folium.events.on('theme.changed', (event) => {
                 const theme = event && event.theme;
-                if (theme) cachedTheme = theme;
+                invalidateDomFontCache();
+                if (theme) {
+                    cachedTheme = theme;
+                    saveCachedTheme(theme);
+                }
                 syncData();
             }),
         ];
@@ -1263,6 +1505,28 @@ const buildSettingsSection = () => ({
             defaultValue: '#eaf6ff',
         },
         {
+            key: 'followThemeColor',
+            type: 'boolean',
+            label: L('歌词颜色跟随主题', 'Follow theme color'),
+            description: L(
+                '开启后桌面歌词、悬浮窗歌词及已唱高亮色自动跟随当前 Folia 主题配色；关闭则使用自定义颜色。',
+                'Automatically follows the active Folia theme colors for lyric text and sung highlights; turn off to use custom colors.',
+            ),
+            group: L('通用', 'Shared'),
+            defaultValue: true,
+        },
+        {
+            key: 'emotionColoring',
+            type: 'boolean',
+            label: L('情绪词配色过渡', 'Emotion word color transitions'),
+            description: L(
+                '开启后使用当前 Folia 主题自带的情绪词配色（wordColors）高亮对应词语，与播放器主舞台保持一致。',
+                'Highlights matching lyric words using the active Folia theme wordColors palette, matching the main player stage.',
+            ),
+            group: L('通用', 'Shared'),
+            defaultValue: true,
+        },
+        {
             key: 'karaoke',
             type: 'boolean',
             label: L('逐字染色', 'Word-by-word coloring'),
@@ -1426,6 +1690,17 @@ const buildSettingsSection = () => ({
             group: L('桌面歌词', 'Desktop lyric'),
             defaultValue: true,
         },
+        {
+            key: 'hideWhenFoliaFocused',
+            type: 'boolean',
+            label: L('Folia 在前台时自动隐藏', 'Auto-hide when Folia is focused'),
+            description: L(
+                '桌面歌词专用：Folia 主窗口处于前台焦点时自动隐藏桌面歌词，切到其他应用或最小化后自动恢复显示。',
+                'Desktop lyric only: automatically hides the desktop lyric while Folia is in the foreground, and restores it when you switch away or minimize Folia.',
+            ),
+            group: L('桌面歌词', 'Desktop lyric'),
+            defaultValue: false,
+        },
     ],
 });
 
@@ -1461,15 +1736,18 @@ const readConfigFromHandle = (handle) => {
             border: values.border !== false,
             pausedDim: values.pausedDim === true,
             backdrop: values.backdrop === true,
-            // 1.8.1 逐字染色：默认关，只有明确 true 才开；平滑过渡默认开，只有明确 false 才关。
+            // 1.8.1 逐字染色：默认关，只有明确 true 才开；平滑过渡与主题色/情绪词默认开，只有明确 false 才关。
+            followThemeColor: values.followThemeColor !== false,
+            emotionColoring: values.emotionColoring !== false,
             karaoke: values.karaoke === true,
             karaokeSmooth: values.karaokeSmooth !== false,
-            showInterlude: (showInterlude = values.showInterlude !== false),
+            showInterlude: values.showInterlude !== false,
             sungColor: typeof values.sungColor === 'string' ? values.sungColor : '#7dd3fc',
             unsungOpacity: toNumber(values.unsungOpacity, 0.55),
         },
         desktop: {
             marquee: values.marquee === true,
+            hideWhenFoliaFocused: values.hideWhenFoliaFocused === true,
         },
         window: {},
     };
@@ -1479,7 +1757,7 @@ const readConfigFromHandle = (handle) => {
  * 注册设置表单，并在每次改动后把配置推给主进程。
  * 返回值里的 push 也用于激活时的首帧下发（此时宿主可能还没恢复完设置值）。
  */
-const registerSettingsSection = (folium) => {
+const registerSettingsSection = (folium, onLocalChange) => {
     const registry = folium.registries && folium.registries.settingsSections;
     if (!registry || typeof registry.register !== 'function') {
         debugLog('[lyric-float] 当前 Folium 没有 settingsSections 注册表，跳过设置表单');
@@ -1492,6 +1770,10 @@ const registerSettingsSection = (folium) => {
     const pushNow = () => {
         const config = readConfigFromHandle(handle);
         if (!config) return;
+        const nextInterlude = config.shared.showInterlude !== false;
+        const interludeChanged = nextInterlude !== showInterlude;
+        showInterlude = nextInterlude;
+        if (interludeChanged && typeof onLocalChange === 'function') onLocalChange();
         if (!folium.rpc || typeof folium.rpc.call !== 'function') return;
         try {
             // 主进程会做一次 normalizeConfig，坏值在那里回落默认，这里不重复校验。
@@ -1785,7 +2067,7 @@ export default function activate(folium) {
 
     // 1.5.0：设置表单。注册成功时 activate 里立刻会把当前配置推一份给 main，
     // 所以窗口在创建后不久就能拿到真实字号 / 外观，而不是等用户去动设置。
-    const settings = registerSettingsSection(folium);
+    const settings = registerSettingsSection(folium, () => engine.syncData(true));
     if (settings) {
         disposers.push(() => settings.dispose());
         // 1.5.1：主进程「重载模组」不会重跑 client（clientUrl 没变），配置真源又在这里，

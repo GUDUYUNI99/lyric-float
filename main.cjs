@@ -392,6 +392,8 @@ const DEFAULT_CONFIG = {
         // 1.7.14：每秒重申置顶 + 重绘一帧，避免被无边框全屏窗口盖住 / 露出来是旧帧。
         keepOnTop: true,
         // 1.8.1 逐字染色：默认关（1.5.0 那次默认开启的直接后果是「没词级时间的歌看起来像坏了」）。
+        followThemeColor: true,
+        emotionColoring: true,
         karaoke: false,
         karaokeSmooth: true,
         sungColor: '#7dd3fc',
@@ -400,6 +402,8 @@ const DEFAULT_CONFIG = {
     desktop: {
         // 1.6.2 起默认开启：用户要的就是「长句能读完」，默认关的话打开设置也看不出变化。
         marquee: true,
+        // Folia 主窗口在前台时自动隐藏桌面歌词（默认关，避免初次打开设置调样式时看不到歌词）。
+        hideWhenFoliaFocused: false,
     },
     window: {},
 };
@@ -453,7 +457,9 @@ const normalizeConfig = (raw) => {
     config.shared.backdrop = sharedSource.backdrop === true;
     // 1.8.4：置顶改成恒定行为（每秒重申一次），不再提供开关；老存档里的 false 也不再生效。
     config.shared.keepOnTop = true;
-    // 1.8.1 逐字染色：开关默认关；平滑过渡默认开；已唱色只认 #rrggbb；未唱透明度夹在 0.2–1（0 会让整句消失）。
+    // 1.8.1 逐字染色：开关默认关；平滑过渡与主题色/情绪词默认开；已唱色只认 #rrggbb；未唱透明度夹在 0.2–1。
+    config.shared.followThemeColor = sharedSource.followThemeColor !== false;
+    config.shared.emotionColoring = sharedSource.emotionColoring !== false;
     config.shared.karaoke = sharedSource.karaoke === true;
     config.shared.karaokeSmooth = sharedSource.karaokeSmooth !== false;
     if (typeof sharedSource.sungColor === 'string') {
@@ -462,7 +468,10 @@ const normalizeConfig = (raw) => {
     }
     const unsungOpacity = toFiniteNumber(sharedSource.unsungOpacity);
     if (unsungOpacity !== null) config.shared.unsungOpacity = clampNumber(unsungOpacity, 0.2, 1);
-    if (desktopSource) config.desktop.marquee = desktopSource.marquee === true;
+    if (desktopSource) {
+        config.desktop.marquee = desktopSource.marquee === true;
+        config.desktop.hideWhenFoliaFocused = desktopSource.hideWhenFoliaFocused === true;
+    }
     return config;
 };
 
@@ -700,6 +709,136 @@ const overlapsTaskbar = (windowBounds) => screen.getAllDisplays().some((display)
  * 右：循环 / 排版 / 音量）+ 歌词原文 + 第二行（译文 / 罗马音）。
  * 整页可拖动（-webkit-app-region: drag），按钮和滑块单独设回 no-drag。
  */
+// 桌面歌词与悬浮窗歌词共用的情绪词匹配脚本（1:1 复刻 Folia wordColoring，支持 Unicode 重音字母与单字兜底）。
+const WORD_COLORING_SCRIPT = `
+const CJK_RE = /[\\u4e00-\\u9fa5\\u3040-\\u30ff\\uac00-\\ud7af]/;
+const normWordToken = (s) => s.toLowerCase().replace(/[^\\p{L}\\p{N}_]/gu, '');
+const validHex = (val) => (typeof val === 'string' && /^#[0-9a-f]{6}$/i.test(val.trim()) ? val.trim().toLowerCase() : '');
+
+const findWordColorMatches = (text, theme) => {
+    const list = theme && Array.isArray(theme.wordColors) ? theme.wordColors : null;
+    if (!text || config.shared.emotionColoring === false || !list || list.length === 0) return [];
+    const compiled = [];
+    for (const entry of list) {
+        if (!entry || typeof entry !== 'object') continue;
+        const word = typeof entry.word === 'string' ? entry.word.trim() : '';
+        const color = validHex(entry.color);
+        if (!word || !color) continue;
+        if (CJK_RE.test(word)) {
+            compiled.push({ color, cjkPhrases: [word], latinWords: [], priority: word.length });
+        } else {
+            const parts = word.split(/\\s+/).map(normWordToken).filter(Boolean);
+            if (parts.length > 0) {
+                compiled.push({ color, cjkPhrases: [], latinWords: parts, priority: Math.max(...parts.map((p) => p.length)) });
+            }
+        }
+    }
+    if (compiled.length === 0) return [];
+    const raw = [];
+    const latinMap = new Map();
+    for (const rule of compiled) {
+        for (const phrase of rule.cjkPhrases) {
+            let pos = 0;
+            while (pos < text.length) {
+                const idx = text.indexOf(phrase, pos);
+                if (idx < 0) break;
+                raw.push({ start: idx, end: idx + phrase.length, color: rule.color, priority: rule.priority });
+                pos = idx + Math.max(phrase.length, 1);
+            }
+        }
+        for (const w of rule.latinWords) {
+            const prev = latinMap.get(w);
+            if (!prev || rule.priority > prev.priority) latinMap.set(w, { color: rule.color, priority: rule.priority });
+        }
+    }
+    if (latinMap.size > 0) {
+        const re = /[\\p{L}\\p{N}_]+/gu;
+        let m;
+        while ((m = re.exec(text)) !== null) {
+            if (CJK_RE.test(m[0])) continue;
+            const hit = latinMap.get(normWordToken(m[0]));
+            if (hit) raw.push({ start: m.index, end: m.index + m[0].length, color: hit.color, priority: hit.priority });
+        }
+    }
+    const chosen = [];
+    raw.sort((a, b) => b.priority - a.priority || a.start - b.start || a.end - b.end);
+    for (const item of raw) {
+        if (!chosen.some((c) => c.start < item.end && item.start < c.end)) chosen.push(item);
+    }
+    chosen.sort((a, b) => a.start - b.start || a.end - b.end);
+    return chosen;
+};
+
+const resolveTokenWordColor = (token, theme) => {
+    const list = theme && Array.isArray(theme.wordColors) ? theme.wordColors : null;
+    if (!token || config.shared.emotionColoring === false || !list || list.length === 0) return '';
+    const trimmed = String(token).trim();
+    if (!trimmed) return '';
+    const isCjk = CJK_RE.test(trimmed);
+    const normTok = isCjk ? '' : normWordToken(trimmed);
+    if (!isCjk && !normTok) return '';
+    for (const entry of list) {
+        if (!entry || typeof entry !== 'object') continue;
+        const word = typeof entry.word === 'string' ? entry.word.trim() : '';
+        const color = validHex(entry.color);
+        if (!word || !color) continue;
+        if (isCjk) {
+            if (word.includes(trimmed)) return color;
+        } else {
+            const parts = word.split(/\\s+/).map(normWordToken).filter(Boolean);
+            if (parts.includes(normTok)) return color;
+        }
+    }
+    return '';
+};
+
+const renderEmotionPlainText = (container, text, theme) => {
+    const list = theme && Array.isArray(theme.wordColors) ? theme.wordColors : null;
+    if (!text || config.shared.emotionColoring === false || !list || list.length === 0) {
+        container.textContent = text;
+        return;
+    }
+    const matches = findWordColorMatches(text, theme);
+    const appendWithTokenFallback = (segment) => {
+        if (!segment) return;
+        let buf = '';
+        const flush = () => {
+            if (buf) {
+                container.appendChild(document.createTextNode(buf));
+                buf = '';
+            }
+        };
+        const tokens = segment.match(/[\\u4e00-\\u9fa5\\u3040-\\u30ff\\uac00-\\ud7af]|[\\p{L}\\p{N}_']+|[^\\u4e00-\\u9fa5\\u3040-\\u30ff\\uac00-\\ud7af\\p{L}\\p{N}_']+/gu) || [segment];
+        for (const tok of tokens) {
+            const color = resolveTokenWordColor(tok, theme);
+            if (color) {
+                flush();
+                const span = document.createElement('span');
+                span.className = 'emotion-word';
+                span.style.setProperty('--emotion-color', color);
+                span.textContent = tok;
+                container.appendChild(span);
+            } else {
+                buf += tok;
+            }
+        }
+        flush();
+    };
+    container.textContent = '';
+    let pos = 0;
+    for (const m of matches) {
+        if (m.start > pos) appendWithTokenFallback(text.slice(pos, m.start));
+        const span = document.createElement('span');
+        span.className = 'emotion-word';
+        span.style.setProperty('--emotion-color', m.color);
+        span.textContent = text.slice(m.start, m.end);
+        container.appendChild(span);
+        pos = m.end;
+    }
+    if (pos < text.length) appendWithTokenFallback(text.slice(pos));
+};
+`;
+
 const WIDGET_HTML = `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -809,8 +948,9 @@ const WIDGET_HTML = `<!DOCTYPE html>
         overflow: hidden;
         text-overflow: ellipsis;
         /* 窗口背景可能是任意壁纸（甚至纯白），所以歌词要自带一圈暗描边保证可读。 */
-        /* 1.7.15：文字颜色可自定义（默认白，观感与之前一致）。 */
+        /* 1.7.15：文字颜色可自定义（默认白，观感与之前一致），支持跟随主题平滑过渡。 */
         color: var(--lyric-color, #ffffff);
+        transition: color 0.45s ease;
         text-shadow: 0 1px 2px rgba(0, 0, 0, 0.9), 0 2px 12px rgba(0, 0, 0, 0.6);
     }
     /* 译文行单独覆盖字号与字重（原文见上面的合并规则）。 */
@@ -833,35 +973,41 @@ const WIDGET_HTML = `<!DOCTYPE html>
         font: inherit;
         will-change: transform;
     }
-    /* 1.8.1 逐字染色：支持传统两态切换，以及按词时长从左到右柔和渐变扫过（is-sweeping）。 */
+    /* 1.8.1 逐字染色：底层保持原生 text-shadow，扫过阶段由 ::after + mask-image 平滑叠加已唱色，
+       彻底避免 filter: drop-shadow 垫在半透明字下导致的瞬间变深。 */
     .word {
-        transition: color 0.1s linear, opacity 0.1s linear;
+        position: relative;
+        display: inline-block;
+        vertical-align: baseline;
+        white-space: pre;
+        transition: none;
     }
-    .word.is-unsung {
-        opacity: var(--unsung-opacity, 0.55);
+    body[data-karaoke-smooth="false"] .word {
+        transition: color 0.1s linear;
+    }
+    .word.is-unsung,
+    .word.is-sweeping {
+        color: color-mix(in srgb, var(--lyric-color, #ffffff) calc(var(--unsung-opacity, 0.55) * 100%), transparent);
+        opacity: 1;
     }
     .word.is-sung {
-        color: var(--sung-color, #7dd3fc);
+        color: var(--word-sung-color, var(--sung-color, #7dd3fc));
         opacity: 1;
     }
-    .word.is-sweeping {
-        --p: 0%;
-        display: inline;
-        transition: none;
-        opacity: 1;
+    .emotion-word {
+        color: var(--emotion-color, var(--lyric-color, #ffffff));
+        transition: color 0.45s ease;
+    }
+    .word.is-sweeping::after {
+        content: attr(data-text);
+        position: absolute;
+        inset: 0;
+        white-space: pre;
+        pointer-events: none;
+        color: var(--word-sung-color, var(--sung-color, #7dd3fc));
         text-shadow: none;
-        color: var(--sung-color, #7dd3fc);
-        -webkit-text-fill-color: transparent;
-        background-image: linear-gradient(
-            90deg,
-            var(--sung-color, #7dd3fc) 0%,
-            var(--sung-color, #7dd3fc) calc(var(--p) - 14%),
-            color-mix(in srgb, var(--lyric-color, #ffffff) calc(var(--unsung-opacity, 0.55) * 100%), transparent) calc(var(--p) + 14%),
-            color-mix(in srgb, var(--lyric-color, #ffffff) calc(var(--unsung-opacity, 0.55) * 100%), transparent) 100%
-        );
-        -webkit-background-clip: text;
-        background-clip: text;
-        filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.9)) drop-shadow(0 2px 10px rgba(0, 0, 0, 0.55));
+        -webkit-mask-image: linear-gradient(90deg, #000 0%, #000 calc(var(--p, 0%) - 14%), transparent calc(var(--p, 0%) + 14%), transparent 100%);
+        mask-image: linear-gradient(90deg, #000 0%, #000 calc(var(--p, 0%) - 14%), transparent calc(var(--p, 0%) + 14%), transparent 100%);
     }
     /* 滚动中改成左对齐：从句子开头读起，滚到最后一段时刚好停在眼眶里。
        已经滚到底（is-scrolled-end）就交还给居中，免得滚动结束那一刻文字突然跳一下。 */
@@ -956,10 +1102,7 @@ const WIDGET_HTML = `<!DOCTYPE html>
         pointer-events: none;
         transition: opacity 0.18s ease;
     }
-    body.hover:not(.pinned) #surface,
-    /* 1.8.6：显示握手期间（body.showing）控制条是提前展开的，如果切换键不跟着展开，
-       就会看到「切回桌面歌词的一瞬间其它按钮都在、只有切换键不在」。两者必须同进同出。 */
-    body.showing:not(.pinned) #surface {
+    body.hover:not(.pinned) #surface {
         opacity: 1;
         pointer-events: auto;
     }
@@ -1183,20 +1326,6 @@ const WIDGET_HTML = `<!DOCTYPE html>
         background: rgba(8, 22, 36, 0.78);
     }
     /*
-     * 1.5.2 显示握手中（body.showing）：窗口还没上屏，页面正在等当下这一帧。
-     * 控制条按悬停效果提前显出来 —— 上一帧画面里控制条是收起的，上屏时若还没展开，
-     * 看起来就是「先闪一下光秃秃的旧歌词、再浮出控制条」。
-     * 这几十毫秒里整窗是穿透的（见 IPC_IGNORE_HINT），显出来也点不到。
-     */
-    body.showing .widget {
-        background-color: rgba(8, 22, 36, var(--surface-alpha, 0.58));
-        border-color: rgba(125, 211, 252, var(--border-alpha, 0.08));
-    }
-    body.showing .controls {
-        transform: none;
-        opacity: 1;
-    }
-    /*
      * 1.8.9 显示握手中（body.show-pending）：把歌词区压住。
      * 只在「窗口本来不可见」时挂上，收到这次显示之后的第一帧有效快照再摘掉。
      * 于是任何兜底提前上屏最多是短暂空白，绝不会再露出上一个句子。
@@ -1221,8 +1350,6 @@ const WIDGET_HTML = `<!DOCTYPE html>
         transition: opacity 0.18s ease;
     }
     body.hover:not(.pinned) #close,
-    /* 1.8.6：同 #surface —— 显示握手期间控制条提前展开，× 也要一起出现，否则「一半按钮在、一半不在」。 */
-    body.showing:not(.pinned) #close,
     body:not(.pinned) #close:focus-visible {
         opacity: 1;
         pointer-events: auto;
@@ -1376,6 +1503,26 @@ let config = {
 };
 
 const SYSTEM_FONT_STACK = "'Microsoft YaHei UI', 'PingFang SC', 'Noto Sans CJK SC', system-ui, sans-serif";
+${WORD_COLORING_SCRIPT}
+const resolveThemeColors = (theme) => {
+    const customBase = validHex(config.shared.lyricColor) || '#ffffff';
+    const customSung = validHex(config.shared.sungColor) || '#7dd3fc';
+    if (config.shared.followThemeColor === false || !theme) {
+        return { baseColor: customBase, sungColor: customSung };
+    }
+    const baseColor = validHex(theme.primaryColor) || customBase;
+    const sungColor = validHex(theme.accentColor) || validHex(theme.secondaryColor) || customSung;
+    return { baseColor, sungColor };
+};
+
+const applyThemeColors = (theme) => {
+    const { baseColor, sungColor } = resolveThemeColors(theme);
+    const style = document.documentElement.style;
+    style.setProperty('--lyric-color', baseColor);
+    style.setProperty('--sung-color', sungColor);
+    if (els.line) els.line.style.color = baseColor;
+    if (els.trans) els.trans.style.color = baseColor;
+};
 
 /**
  * 把配置写成 CSS 变量 / body[data-*]：外观全走 CSS，渲染逻辑不用到处判断。
@@ -1408,20 +1555,15 @@ const applyConfig = (next) => {
     style.setProperty('--surface-alpha', String(current.surfaceOpacity));
     style.setProperty('--border-alpha', current.border ? '0.08' : '0');
     // 1.7.15：桌面歌词文字颜色。CSS 变量 + 内联双保险（悬浮窗那边踩过「设置改了不生效」）。
-    const lyricColor = /^#[0-9a-f]{6}$/i.test(String(current.lyricColor || '')) ? String(current.lyricColor).toLowerCase() : '#ffffff';
-    style.setProperty('--lyric-color', lyricColor);
-    if (els.line) els.line.style.color = lyricColor;
-    if (els.trans) els.trans.style.color = lyricColor;
-    // 1.8.1 逐字染色：已唱色只认 #rrggbb，未唱透明度夹在 0.2–1（和 main 侧 normalizeConfig 一致）。
-    const sungColor = /^#[0-9a-f]{6}$/i.test(String(current.sungColor || '')) ? String(current.sungColor).toLowerCase() : '#7dd3fc';
+    applyThemeColors(lastPayload && lastPayload.theme);
     const unsungOpacity = Number.isFinite(Number(current.unsungOpacity))
         ? Math.min(1, Math.max(0.2, Number(current.unsungOpacity)))
         : 0.55;
-    style.setProperty('--sung-color', sungColor);
     style.setProperty('--unsung-opacity', String(unsungOpacity));
     document.body.dataset.surface = current.surface;
     document.body.dataset.backdrop = String(current.backdrop === true);
     document.body.dataset.pausedDim = String(current.pausedDim === true);
+    document.body.dataset.karaokeSmooth = String(current.karaokeSmooth !== false);
     applyFontFamily(lastPayload && lastPayload.theme);
     // 1.6.1 长句滚动开关：先挂类让 CSS 立刻生效，再按新字号重排这一句的滚动。
     // 关掉时 remeasureLyrics 里的 resetMarquee 会把平移和临时字号一并清掉。
@@ -1549,8 +1691,7 @@ const paintSecondFollow = (progress) => {
         els.trans.style.opacity = '';
         return;
     }
-    const sungColor = /^#[0-9a-f]{6}$/i.test(String(config.shared.sungColor || '')) ? String(config.shared.sungColor).toLowerCase() : '#7dd3fc';
-    const baseColor = /^#[0-9a-f]{6}$/i.test(String(config.shared.lyricColor || '')) ? String(config.shared.lyricColor).toLowerCase() : '#ffffff';
+    const { baseColor, sungColor } = resolveThemeColors(lastPayload && lastPayload.theme);
     const unsungOpacity = Number.isFinite(Number(config.shared.unsungOpacity))
         ? Math.min(1, Math.max(0.2, Number(config.shared.unsungOpacity)))
         : 0.55;
@@ -1566,18 +1707,37 @@ const renderKaraokeLine = (line, payload, receivedAt) => {
         stopKaraoke();
         return false;
     }
-    const key = String(line.text || '') + '|' + words.map((word) => word.startTime).join(',');
+    const wcSig = config.shared.emotionColoring !== false && payload && payload.theme && Array.isArray(payload.theme.wordColors)
+        ? payload.theme.wordColors.map((w) => w.word + ':' + w.color).join(',')
+        : '';
+    const key = String(line.text || '') + '|' + words.map((word) => word.startTime).join(',') + '|' + wcSig;
     // 1.8.9：span 被别的路径（显示握手清字、重新渲染）摘出 DOM 后，key 还是同一个，
     // 只重设基准就会画在已经脱离文档的节点上 → 原文空白。这里补一道 isConnected 保险。
     const detached = Boolean(karaoke && karaoke.spans.length && !karaoke.spans[0].el.isConnected);
     if (!karaoke || detached || karaoke.key !== key) {
         stopKaraoke();
         els.lineTrack.textContent = '';
+        const fullJoined = words.map((w) => w.text).join('');
+        const wcMatches = findWordColorMatches(fullJoined, payload && payload.theme);
         const spans = [];
+        let charOffset = 0;
+        let matchIdx = 0;
         for (const word of words) {
+            const wStart = charOffset;
+            const wEnd = charOffset + word.text.length;
+            charOffset = wEnd;
+            while (matchIdx < wcMatches.length && wcMatches[matchIdx].end <= wStart) matchIdx += 1;
+            const hit = wcMatches[matchIdx];
             const span = document.createElement('span');
             span.className = 'word is-unsung';
             span.textContent = word.text;
+            span.dataset.text = word.text;
+            const wordColor = (hit && hit.start < wEnd && wStart < hit.end)
+                ? hit.color
+                : resolveTokenWordColor(word.text, payload && payload.theme);
+            if (wordColor) {
+                span.style.setProperty('--word-sung-color', wordColor);
+            }
             els.lineTrack.appendChild(span);
             const end = Number.isFinite(Number(word.endTime)) && Number(word.endTime) > word.startTime
                 ? Number(word.endTime)
@@ -1893,9 +2053,10 @@ const render = (payload, receivedAt) => {
     );
     // 1.6.7：没歌词 / 还没到第一句时换文案；其余（含空字符串）都用快照里的文本。
     // 1.8.1：逐字染色开启且有词级时间时，轨道里改成「每个词一个 span」；否则整行文本。
+    applyThemeColors(payload.theme);
     if (!(karaokeEnabled() && line.index >= 0 && renderKaraokeLine(line, payload, receivedAt))) {
         stopKaraoke();
-        els.lineTrack.textContent = lyricTextOf(payload);
+        renderEmotionPlainText(els.lineTrack, lyricTextOf(payload), payload.theme);
     }
     // 暂停变淡要知道播放状态；只认 playing，其他都当暂停。
     document.body.dataset.playback = typeof payload.state === 'string' ? payload.state : 'paused';
@@ -2030,12 +2191,11 @@ let showTimer = null;
 let showReleaseTimer = null;
 // 1.8.9：这次显示握手已经重试过几次（见 waitForFreshFrame）。
 let showRetry = 0;
-// 1.5.6 铺底：applyShownStyle 挂上 body.showing（底色 + 控制条提前展开），
-// releaseShownStyle 在上屏之后的第一帧快照里撤掉，交还给悬停规则。
+// 显示握手不再强制挂 body.showing 铺深色底与控制条，避免恢复显示时闪出半透明黑底；
+// 同时清掉残留 hover 态，由悬停轮询在鼠标真正移入时再自然显示底色与按钮。
 const applyShownStyle = () => {
-    document.body.classList.add('showing');
+    document.body.classList.remove('showing', 'hover');
 };
-// 上屏已经完成、快照也画上去了：这时才把铺底撤掉，交还给悬停规则（见 IPC_DATA 监听）。
 const releaseShownStyle = () => {
     if (shownPending) return;
     document.body.classList.remove('showing');
@@ -2628,28 +2788,34 @@ body[data-desktop="true"] .topbar { visibility: hidden; }
  * 等这一句唱完才回正中」。译文不参与横向滚动，这里显式拉回居中。
  */
 .row.current.is-scrolling .row-sub { text-align: center; }
-/* 1.8.1 逐字染色：支持两态切换与按词时长平滑渐变扫过（is-sweeping）。 */
-.word { transition: color 0.1s linear, opacity 0.1s linear; }
-.word.is-unsung { opacity: var(--unsung-opacity, 0.55); }
-.word.is-sung { color: var(--sung-color, #7dd3fc); opacity: 1; }
-.word.is-sweeping {
-    --p: 0%;
-    display: inline;
+/* 1.8.1 逐字染色：底层保持原生阴影，扫过阶段由 ::after + mask-image 平滑叠加已唱色，无变深闪烁。 */
+.word {
+    position: relative;
+    display: inline-block;
+    vertical-align: baseline;
+    white-space: pre;
     transition: none;
+}
+body[data-karaoke-smooth="false"] .word {
+    transition: color 0.1s linear;
+}
+.word.is-unsung,
+.word.is-sweeping {
+    color: color-mix(in srgb, var(--popup-color, #eaf6ff) calc(var(--unsung-opacity, 0.55) * 100%), transparent);
     opacity: 1;
+}
+.word.is-sung { color: var(--word-sung-color, var(--sung-color, #7dd3fc)); opacity: 1; }
+.emotion-word { color: var(--emotion-color, var(--popup-color, #eaf6ff)); transition: color 0.45s ease; }
+.word.is-sweeping::after {
+    content: attr(data-text);
+    position: absolute;
+    inset: 0;
+    white-space: pre;
+    pointer-events: none;
+    color: var(--word-sung-color, var(--sung-color, #7dd3fc));
     text-shadow: none;
-    color: var(--sung-color, #7dd3fc);
-    -webkit-text-fill-color: transparent;
-    background-image: linear-gradient(
-        90deg,
-        var(--sung-color, #7dd3fc) 0%,
-        var(--sung-color, #7dd3fc) calc(var(--p) - 14%),
-        color-mix(in srgb, var(--popup-color, #eaf6ff) calc(var(--unsung-opacity, 0.55) * 100%), transparent) calc(var(--p) + 14%),
-        color-mix(in srgb, var(--popup-color, #eaf6ff) calc(var(--unsung-opacity, 0.55) * 100%), transparent) 100%
-    );
-    -webkit-background-clip: text;
-    background-clip: text;
-    filter: drop-shadow(0 1px 4px rgba(0, 0, 0, 0.72));
+    -webkit-mask-image: linear-gradient(90deg, #000 0%, #000 calc(var(--p, 0%) - 14%), transparent calc(var(--p, 0%) + 14%), transparent 100%);
+    mask-image: linear-gradient(90deg, #000 0%, #000 calc(var(--p, 0%) - 14%), transparent calc(var(--p, 0%) + 14%), transparent 100%);
 }
 
 /* 桌面模式（点击穿透）下唯一可点的「退出」键：默认隐藏，光标压上来才亮。 */
@@ -2851,7 +3017,28 @@ let lastVolumeSent = null;
 // 1.9.1：手输音量期间不接收回推帧的音量覆盖。
 let volumeEditing = false;
 let popupLayout = 'text';
-let config = { shared: { popupFontSize: ${POPUP_FONT_SIZE_DEFAULT}, popupColor: '#eaf6ff', karaoke: false, sungColor: '#7dd3fc', unsungOpacity: 0.55 } };
+let config = { shared: { popupFontSize: ${POPUP_FONT_SIZE_DEFAULT}, popupColor: '#eaf6ff', fontMode: 'system', followThemeColor: true, emotionColoring: true, karaoke: false, karaokeSmooth: true, sungColor: '#7dd3fc', unsungOpacity: 0.55 } };
+const POPUP_SYSTEM_FONT_STACK = "'Microsoft YaHei UI', 'PingFang SC', 'Noto Sans CJK SC', system-ui, sans-serif";
+${WORD_COLORING_SCRIPT}
+const resolvePopupThemeColors = (theme) => {
+    const customBase = validHex(config.shared.popupColor) || '#eaf6ff';
+    const customSung = validHex(config.shared.sungColor) || '#7dd3fc';
+    if (config.shared.followThemeColor === false || !theme) {
+        return { baseColor: customBase, sungColor: customSung };
+    }
+    const baseColor = validHex(theme.primaryColor) || customBase;
+    const sungColor = validHex(theme.accentColor) || validHex(theme.secondaryColor) || customSung;
+    return { baseColor, sungColor };
+};
+const applyPopupThemeColors = (theme) => {
+    const { baseColor, sungColor } = resolvePopupThemeColors(theme);
+    document.documentElement.style.setProperty('--sung-color', sungColor);
+    applyPopupColor(baseColor);
+};
+const applyPopupFontFamily = (theme) => {
+    const themeStack = theme && typeof theme.fontStack === 'string' ? theme.fontStack : '';
+    document.body.style.fontFamily = config.shared.fontMode === 'theme' && themeStack ? themeStack : POPUP_SYSTEM_FONT_STACK;
+};
 // 滚动歌词的几何量：每次 fitLayout 重算。
 let geometry = { size: 24, lineHeight: 36, gap: 23, lineUnit: 36, rows: 1 };
 // 上一次渲染窗口的起点与行数，用来算「这次该往哪边滑」。
@@ -2892,8 +3079,12 @@ const applyConfig = (next) => {
         shared: {
             popupFontSize: clamped,
             popupColor: color,
+            fontMode: shared.fontMode === 'theme' ? 'theme' : 'system',
+            followThemeColor: shared.followThemeColor !== false,
+            emotionColoring: shared.emotionColoring !== false,
             // 1.8.1：逐字染色沿用同一套设置（两个窗口一起生效）。
             karaoke: shared.karaoke === true,
+            karaokeSmooth: shared.karaokeSmooth !== false,
             sungColor: typeof shared.sungColor === 'string' && /^#[0-9a-f]{6}$/i.test(shared.sungColor.trim())
                 ? shared.sungColor.trim().toLowerCase()
                 : '#7dd3fc',
@@ -2902,10 +3093,12 @@ const applyConfig = (next) => {
                 : 0.55,
         },
     };
-    document.documentElement.style.setProperty('--sung-color', config.shared.sungColor);
     document.documentElement.style.setProperty('--unsung-opacity', String(config.shared.unsungOpacity));
-    applyPopupColor(color);
+    document.body.dataset.karaokeSmooth = String(config.shared.karaokeSmooth !== false);
+    applyPopupFontFamily(lastPayload && lastPayload.theme);
+    applyPopupThemeColors(lastPayload && lastPayload.theme);
     fitLayout();
+    if (lastPayload) render(lastPayload);
 };
 
 const lyricTextOf = (payload) => {
@@ -3153,8 +3346,7 @@ const paintPopupSecondFollow = (progress) => {
         row.style.opacity = '';
         return;
     }
-    const sungColor = /^#[0-9a-f]{6}$/i.test(String(config.shared.sungColor || '')) ? String(config.shared.sungColor).toLowerCase() : '#7dd3fc';
-    const baseColor = /^#[0-9a-f]{6}$/i.test(String(config.shared.popupColor || '')) ? String(config.shared.popupColor).toLowerCase() : '#eaf6ff';
+    const { baseColor, sungColor } = resolvePopupThemeColors(lastPayload && lastPayload.theme);
     const unsungOpacity = Number.isFinite(Number(config.shared.unsungOpacity))
         ? Math.min(1, Math.max(0.2, Number(config.shared.unsungOpacity)))
         : 0.55;
@@ -3163,22 +3355,41 @@ const paintPopupSecondFollow = (progress) => {
     row.style.opacity = String(unsungOpacity + (1 - unsungOpacity) * t);
 };
 
-/** 把当前行的文本换成「每个词一个 span」；没词级时间就保持整行文本。 */
+/** 把当前行的文本换成「每个词一个 span」；非逐字或无词级时间时也按主题 wordColors 着色情绪词。 */
 const paintCurrentKaraoke = (payload) => {
     stopPopupKaraoke();
-    if (config.shared.karaoke !== true) return;
-    const line = payload && payload.line ? payload.line : null;
-    const words = line && Array.isArray(line.words) ? line.words : null;
-    if (!words || words.length < 2) return;
     const view = els.rows && els.rows.querySelector('.row.current');
     const el = view && view.querySelector('.row-text');
     if (!el) return;
+    const line = payload && payload.line ? payload.line : null;
+    const words = line && Array.isArray(line.words) ? line.words : null;
+    if (config.shared.karaoke !== true || !words || words.length < 2) {
+        const plain = el.textContent || '';
+        if (plain) renderEmotionPlainText(el, plain, payload && payload.theme);
+        return;
+    }
     el.textContent = '';
+    const fullJoined = words.map((w) => w.text).join('');
+    const wcMatches = findWordColorMatches(fullJoined, payload && payload.theme);
     const spans = [];
+    let charOffset = 0;
+    let matchIdx = 0;
     for (const word of words) {
+        const wStart = charOffset;
+        const wEnd = charOffset + word.text.length;
+        charOffset = wEnd;
+        while (matchIdx < wcMatches.length && wcMatches[matchIdx].end <= wStart) matchIdx += 1;
+        const hit = wcMatches[matchIdx];
         const span = document.createElement('span');
         span.className = 'word is-unsung';
         span.textContent = word.text;
+        span.dataset.text = word.text;
+        const wordColor = (hit && hit.start < wEnd && wStart < hit.end)
+            ? hit.color
+            : resolveTokenWordColor(word.text, payload && payload.theme);
+        if (wordColor) {
+            span.style.setProperty('--word-sung-color', wordColor);
+        }
         el.appendChild(span);
         const end = Number.isFinite(Number(word.endTime)) && Number(word.endTime) > word.startTime
             ? Number(word.endTime)
@@ -3302,6 +3513,8 @@ const paintRows = (payload) => {
 const render = (payload) => {
     if (!payload || typeof payload !== 'object') return;
     lastPayload = payload;
+    applyPopupFontFamily(payload.theme);
+    applyPopupThemeColors(payload.theme);
     paintRows(payload);
     // 1.8.1：暂停时收掉横向滚动与逐字染色的 rAF，恢复播放接着走。
     syncPopupMotion();
@@ -4383,8 +4596,8 @@ module.exports = function activate(api) {
     const showWidgetWindow = (force) => {
         const widgetWindow = state.win;
         cancelShownWait();
-        // 期间被关掉 / 被销毁 / 模组已停用：不再上屏。
-        if (!widgetWindow || widgetWindow.isDestroyed() || !state.widgetOpen || state.disposed) return;
+        // 期间被关掉 / 被销毁 / 模组已停用 / Folia 在前台需自动隐藏：不再上屏。
+        if (!widgetWindow || widgetWindow.isDestroyed() || !state.widgetOpen || state.disposed || shouldAutoHideDesktop()) return;
         try {
             widgetWindow.setIgnoreMouseEvents(true, { forward: true });
         } catch (error) {
@@ -4614,6 +4827,51 @@ module.exports = function activate(api) {
         }
     };
 
+    const isHostWindowFocused = () => {
+        for (const hostWindow of state.hostWindows) {
+            if (!hostWindow || hostWindow.isDestroyed()) continue;
+            try {
+                if (hostWindow.isVisible() && !hostWindow.isMinimized() && hostWindow.isFocused()) {
+                    return true;
+                }
+            } catch (error) {
+                // 忽略已失效窗口
+            }
+        }
+        return false;
+    };
+
+    const shouldAutoHideDesktop = () => Boolean(
+        state.config.desktop
+        && state.config.desktop.hideWhenFoliaFocused === true
+        && state.surface === SURFACE_DESKTOP
+        && isHostWindowFocused(),
+    );
+
+    const syncAutoHideDesktop = () => {
+        if (state.disposed || !state.widgetOpen || state.surface !== SURFACE_DESKTOP) return;
+        const widgetWindow = state.win;
+        if (!widgetWindow || widgetWindow.isDestroyed()) return;
+        if (shouldAutoHideDesktop()) {
+            if (widgetWindow.isVisible() || state.shownTimer) hideWidgetWindow();
+            return;
+        }
+        if (!widgetWindow.isVisible() && !state.shownTimer) {
+            const showSince = Date.now();
+            sendActionToClient({ action: 'request-sync' });
+            applyWindowSize();
+            try {
+                widgetWindow.webContents.send(IPC_SHOW, {
+                    since: showSince,
+                    visible: false,
+                });
+            } catch (error) {
+                api.log.warn(LOG_PREFIX + ' 自动恢复桌面歌词通知页面失败', error);
+            }
+            waitForShown();
+        }
+    };
+
     const stopTopmostWatch = () => {
         if (state.topmostTick) {
             clearInterval(state.topmostTick);
@@ -4622,6 +4880,7 @@ module.exports = function activate(api) {
         // 1.8.2：焦点监听跟定时器一起登记、一起撤，避免重复挂监听。
         if (state.focusBound) {
             app.removeListener('browser-window-focus', onAppFocus);
+            app.removeListener('browser-window-blur', onAppBlur);
             state.focusBound = false;
         }
     };
@@ -4633,17 +4892,25 @@ module.exports = function activate(api) {
                 stopTopmostWatch();
                 return;
             }
+            syncAutoHideDesktop();
             reassertTopmost();
         }, TOPMOST_REFRESH_MS);
         if (!state.focusBound) {
             app.on('browser-window-focus', onAppFocus);
+            app.on('browser-window-blur', onAppBlur);
             state.focusBound = true;
         }
     };
 
-    /** 应用/窗口重新获得焦点时立刻补一次：alt-tab 回来、全屏应用退出后能马上回到最上层。 */
+    /** 应用/窗口重新获得焦点时立刻补一次：alt-tab 回来、全屏应用退出后能马上回到最上层，并同步前台自动隐藏。 */
     const onAppFocus = () => {
+        syncAutoHideDesktop();
         reassertTopmost();
+    };
+
+    /** 窗口失焦（切到其他应用或最小化）时立刻检查是否需要恢复桌面歌词。 */
+    const onAppBlur = () => {
+        syncAutoHideDesktop();
     };
 
     const startHoverWatch = (widgetWindow) => {
@@ -4887,7 +5154,10 @@ module.exports = function activate(api) {
             // showInactive：悬浮歌词不该把键盘焦点从主窗口/别的应用抢走。
             // 1.4.0：上次退出时是「关掉」状态就别显示，窗口建好先留着（播放条「词」按钮随时叫醒）。
             // 1.7.0：当前形态是悬浮窗歌词时也不上屏，由 applySurface / 启动逻辑负责摆窗口。
-            const shouldShow = !widgetWindow.isDestroyed() && state.widgetOpen && state.surface === SURFACE_DESKTOP;
+            const shouldShow = !widgetWindow.isDestroyed()
+                && state.widgetOpen
+                && state.surface === SURFACE_DESKTOP
+                && !shouldAutoHideDesktop();
             // 1.8.2：启动时就该上屏却不上屏，是「窗口消失」的高频原因，把判断依据记下来。
             api.log.info(LOG_PREFIX + ' 悬浮窗就绪', JSON.stringify({
                 shouldShow,
@@ -5698,8 +5968,18 @@ module.exports = function activate(api) {
         if (state.hostWindows.has(hostWindow)) return;
         state.hostWindows.add(hostWindow);
         state.recreateAttempts = 0;
+        const onHostStateChange = () => {
+            if (!state.disposed) syncAutoHideDesktop();
+        };
+        hostWindow.on('minimize', onHostStateChange);
+        hostWindow.on('hide', onHostStateChange);
+        hostWindow.on('restore', onHostStateChange);
         hostWindow.once('closed', () => {
+            hostWindow.removeListener('minimize', onHostStateChange);
+            hostWindow.removeListener('hide', onHostStateChange);
+            hostWindow.removeListener('restore', onHostStateChange);
             state.hostWindows.delete(hostWindow);
+            onHostStateChange();
             scheduleHostEmptyCheck();
         });
     };
@@ -6159,6 +6439,7 @@ module.exports = function activate(api) {
         state.config = next;
         applyWindowSize();
         sendConfigToWindow();
+        syncAutoHideDesktop();
         api.log.info(
             LOG_PREFIX + ' 配置已更新',
             JSON.stringify({ shared: next.shared, desktop: next.desktop }),
@@ -6264,6 +6545,7 @@ module.exports = function activate(api) {
             }
             if (state.focusBound) {
                 app.removeListener('browser-window-focus', onAppFocus);
+                app.removeListener('browser-window-blur', onAppBlur);
                 state.focusBound = false;
             }
         } catch (error) {
@@ -6307,7 +6589,7 @@ module.exports = function activate(api) {
         if (state.surface === SURFACE_POPUP) {
             hideWidgetWindow();
             if (state.widgetOpen) showPopupWindow();
-        } else if (state.widgetOpen && state.win && !state.win.isDestroyed()) {
+        } else if (state.widgetOpen && !shouldAutoHideDesktop() && state.win && !state.win.isDestroyed()) {
             // ready-to-show 里已经 showInactive 过一次，这里只是兜底（页面加载失败的窗口不会触发 ready-to-show）。
             try {
                 state.win.showInactive();
