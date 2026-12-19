@@ -393,6 +393,7 @@ const DEFAULT_CONFIG = {
         keepOnTop: true,
         // 1.8.1 逐字染色：默认关（1.5.0 那次默认开启的直接后果是「没词级时间的歌看起来像坏了」）。
         karaoke: false,
+        karaokeSmooth: true,
         sungColor: '#7dd3fc',
         unsungOpacity: 0.55,
     },
@@ -452,8 +453,9 @@ const normalizeConfig = (raw) => {
     config.shared.backdrop = sharedSource.backdrop === true;
     // 1.8.4：置顶改成恒定行为（每秒重申一次），不再提供开关；老存档里的 false 也不再生效。
     config.shared.keepOnTop = true;
-    // 1.8.1 逐字染色：开关默认关；已唱色只认 #rrggbb；未唱透明度夹在 0.2–1（0 会让整句消失）。
+    // 1.8.1 逐字染色：开关默认关；平滑过渡默认开；已唱色只认 #rrggbb；未唱透明度夹在 0.2–1（0 会让整句消失）。
     config.shared.karaoke = sharedSource.karaoke === true;
+    config.shared.karaokeSmooth = sharedSource.karaokeSmooth !== false;
     if (typeof sharedSource.sungColor === 'string') {
         const sungColor = sharedSource.sungColor.trim().toLowerCase();
         if (/^#[0-9a-f]{6}$/.test(sungColor)) config.shared.sungColor = sungColor;
@@ -831,8 +833,7 @@ const WIDGET_HTML = `<!DOCTYPE html>
         font: inherit;
         will-change: transform;
     }
-    /* 1.8.1 逐字染色：每个词一个 span，只在「已唱 / 未唱」两态之间切 class，
-       颜色与透明度都来自 CSS 变量（和 1.5.0 的做法一致，避免每帧写行内样式）。 */
+    /* 1.8.1 逐字染色：支持传统两态切换，以及按词时长从左到右柔和渐变扫过（is-sweeping）。 */
     .word {
         transition: color 0.1s linear, opacity 0.1s linear;
     }
@@ -842,6 +843,25 @@ const WIDGET_HTML = `<!DOCTYPE html>
     .word.is-sung {
         color: var(--sung-color, #7dd3fc);
         opacity: 1;
+    }
+    .word.is-sweeping {
+        --p: 0%;
+        display: inline;
+        transition: none;
+        opacity: 1;
+        text-shadow: none;
+        color: var(--sung-color, #7dd3fc);
+        -webkit-text-fill-color: transparent;
+        background-image: linear-gradient(
+            90deg,
+            var(--sung-color, #7dd3fc) 0%,
+            var(--sung-color, #7dd3fc) calc(var(--p) - 14%),
+            color-mix(in srgb, var(--lyric-color, #ffffff) calc(var(--unsung-opacity, 0.55) * 100%), transparent) calc(var(--p) + 14%),
+            color-mix(in srgb, var(--lyric-color, #ffffff) calc(var(--unsung-opacity, 0.55) * 100%), transparent) 100%
+        );
+        -webkit-background-clip: text;
+        background-clip: text;
+        filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.9)) drop-shadow(0 2px 10px rgba(0, 0, 0, 0.55));
     }
     /* 滚动中改成左对齐：从句子开头读起，滚到最后一段时刚好停在眼眶里。
        已经滚到底（is-scrolled-end）就交还给居中，免得滚动结束那一刻文字突然跳一下。 */
@@ -1459,15 +1479,33 @@ const stopKaraoke = () => {
 
 const karaokeNow = () => (karaoke ? karaoke.base + (performance.now() - karaoke.startedAt) / 1000 : 0);
 
-/** 只切「已唱 / 未唱」两个 class，颜色与透明度交给 CSS 变量。 */
+/** 按当前词时间更新状态：平滑模式下在 [start, end] 内柔和渐变扫过，否则退回两态切换。 */
 const paintKaraokeAt = (time) => {
     if (!karaoke) return;
+    const smooth = config.shared.karaokeSmooth !== false;
     for (const item of karaoke.spans) {
-        const sung = time >= item.start;
-        if (sung === item.sung) continue;
-        item.sung = sung;
-        item.el.classList.toggle('is-sung', sung);
-        item.el.classList.toggle('is-unsung', !sung);
+        if (smooth && item.end > item.start + 0.01 && time > item.start && time < item.end) {
+            const ratio = (time - item.start) / (item.end - item.start);
+            const pct = Math.round((-14 + ratio * 128) * 10) / 10;
+            if (item.state !== 'sweeping') {
+                item.state = 'sweeping';
+                item.el.classList.add('is-sweeping');
+                item.el.classList.remove('is-sung', 'is-unsung');
+            }
+            if (pct !== item.pct) {
+                item.pct = pct;
+                item.el.style.setProperty('--p', pct + '%');
+            }
+            continue;
+        }
+        const nextState = time >= (smooth ? item.end : item.start) ? 'sung' : 'unsung';
+        if (nextState === item.state) continue;
+        item.state = nextState;
+        item.pct = null;
+        item.el.style.removeProperty('--p');
+        item.el.classList.remove('is-sweeping');
+        item.el.classList.toggle('is-sung', nextState === 'sung');
+        item.el.classList.toggle('is-unsung', nextState === 'unsung');
     }
 };
 
@@ -1541,7 +1579,10 @@ const renderKaraokeLine = (line, payload, receivedAt) => {
             span.className = 'word is-unsung';
             span.textContent = word.text;
             els.lineTrack.appendChild(span);
-            spans.push({ el: span, start: word.startTime, sung: false });
+            const end = Number.isFinite(Number(word.endTime)) && Number(word.endTime) > word.startTime
+                ? Number(word.endTime)
+                : word.startTime;
+            spans.push({ el: span, start: word.startTime, end, state: 'unsung', pct: null });
         }
         karaoke = { key, spans, base: lyricNowFrom(payload, receivedAt), startedAt: performance.now(), raf: 0 };
     } else {
@@ -2587,10 +2628,29 @@ body[data-desktop="true"] .topbar { visibility: hidden; }
  * 等这一句唱完才回正中」。译文不参与横向滚动，这里显式拉回居中。
  */
 .row.current.is-scrolling .row-sub { text-align: center; }
-/* 1.8.1 逐字染色：只在「已唱 / 未唱」两态之间切 class，颜色与透明度来自 CSS 变量。 */
+/* 1.8.1 逐字染色：支持两态切换与按词时长平滑渐变扫过（is-sweeping）。 */
 .word { transition: color 0.1s linear, opacity 0.1s linear; }
 .word.is-unsung { opacity: var(--unsung-opacity, 0.55); }
 .word.is-sung { color: var(--sung-color, #7dd3fc); opacity: 1; }
+.word.is-sweeping {
+    --p: 0%;
+    display: inline;
+    transition: none;
+    opacity: 1;
+    text-shadow: none;
+    color: var(--sung-color, #7dd3fc);
+    -webkit-text-fill-color: transparent;
+    background-image: linear-gradient(
+        90deg,
+        var(--sung-color, #7dd3fc) 0%,
+        var(--sung-color, #7dd3fc) calc(var(--p) - 14%),
+        color-mix(in srgb, var(--popup-color, #eaf6ff) calc(var(--unsung-opacity, 0.55) * 100%), transparent) calc(var(--p) + 14%),
+        color-mix(in srgb, var(--popup-color, #eaf6ff) calc(var(--unsung-opacity, 0.55) * 100%), transparent) 100%
+    );
+    -webkit-background-clip: text;
+    background-clip: text;
+    filter: drop-shadow(0 1px 4px rgba(0, 0, 0, 0.72));
+}
 
 /* 桌面模式（点击穿透）下唯一可点的「退出」键：默认隐藏，光标压上来才亮。 */
 .playlist {
@@ -3023,12 +3083,30 @@ const popupKaraokeNow = () => (popupKaraoke ? popupKaraoke.base + (performance.n
 
 const paintPopupKaraokeAt = (time) => {
     if (!popupKaraoke) return;
+    const smooth = config.shared.karaokeSmooth !== false;
     for (const item of popupKaraoke.spans) {
-        const sung = time >= item.start;
-        if (sung === item.sung) continue;
-        item.sung = sung;
-        item.el.classList.toggle('is-sung', sung);
-        item.el.classList.toggle('is-unsung', !sung);
+        if (smooth && item.end > item.start + 0.01 && time > item.start && time < item.end) {
+            const ratio = (time - item.start) / (item.end - item.start);
+            const pct = Math.round((-14 + ratio * 128) * 10) / 10;
+            if (item.state !== 'sweeping') {
+                item.state = 'sweeping';
+                item.el.classList.add('is-sweeping');
+                item.el.classList.remove('is-sung', 'is-unsung');
+            }
+            if (pct !== item.pct) {
+                item.pct = pct;
+                item.el.style.setProperty('--p', pct + '%');
+            }
+            continue;
+        }
+        const nextState = time >= (smooth ? item.end : item.start) ? 'sung' : 'unsung';
+        if (nextState === item.state) continue;
+        item.state = nextState;
+        item.pct = null;
+        item.el.style.removeProperty('--p');
+        item.el.classList.remove('is-sweeping');
+        item.el.classList.toggle('is-sung', nextState === 'sung');
+        item.el.classList.toggle('is-unsung', nextState === 'unsung');
     }
 };
 
@@ -3102,7 +3180,10 @@ const paintCurrentKaraoke = (payload) => {
         span.className = 'word is-unsung';
         span.textContent = word.text;
         el.appendChild(span);
-        spans.push({ el: span, start: word.startTime, sung: false });
+        const end = Number.isFinite(Number(word.endTime)) && Number(word.endTime) > word.startTime
+            ? Number(word.endTime)
+            : word.startTime;
+        spans.push({ el: span, start: word.startTime, end, state: 'unsung', pct: null });
     }
     popupKaraoke = { spans, base: popupLyricNow(payload), startedAt: performance.now(), raf: 0 };
     paintPopupKaraokeAt(popupKaraoke.base);

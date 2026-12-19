@@ -158,6 +158,7 @@ const EMPTY_LYRIC_DEBOUNCE_MS = 1500;
 // （src/components/remote/remoteLyricLine.ts：「here that is a gap, never a line to show」）。
 // 宿主没有把这个判定开放给模组（folium.d.ts 里没有），只能按这个哨兵值认。
 const INTERLUDE_FULL_TEXT = '......';
+let showInterlude = true;
 const LOOP_MODES = ['off', 'all', 'one'];
 
 // 轮询周期：驱动「句内换行」这类没有事件的状态变化。100ms 足够让换句看起来是即时的，
@@ -341,7 +342,7 @@ const findLastRealLineIndex = (lines, time) => {
  */
 const resolveLineIndex = (lines, time) => {
     const active = findApproximateLineIndex(lines, time);
-    if (active >= 0 && !isInterludeLine(lines[active])) return active;
+    if (active >= 0 && (showInterlude || !isInterludeLine(lines[active]))) return active;
     return findLastRealLineIndex(lines, time);
 };
 
@@ -353,8 +354,8 @@ const resolveLineIndex = (lines, time) => {
  */
 const readContext = (lines, lineIndex) => {
     const safeLines = Array.isArray(lines) ? lines : [];
-    const textOf = (line) => {
-        if (!line || isInterludeLine(line)) return null;
+    const textOf = (line, allowInterlude = false) => {
+        if (!line || (!allowInterlude && isInterludeLine(line))) return null;
         const text = typeof line.fullText === 'string' ? line.fullText : '';
         return text === '' ? null : {
             text,
@@ -363,14 +364,14 @@ const readContext = (lines, lineIndex) => {
         };
     };
     // 1.7.8：滚动歌词要高窗口一屏放十几句，所以额外带一个以当前句为中心的窗口（±20 句）。
-    // index 用真实行号，页面靠它判断哪一行是「当前句」；插曲行与空行在这里就被滤掉。
+    // index 用真实行号，页面靠它判断哪一行是「当前句」；非当前插曲行与空行在这里滤掉。
     const CONTEXT_RADIUS = 20;
     const anchor = lineIndex >= 0 ? lineIndex : 0;
     const windowFrom = Math.max(0, anchor - CONTEXT_RADIUS);
     const windowTo = Math.min(safeLines.length - 1, anchor + CONTEXT_RADIUS);
     const windowLines = [];
     for (let i = windowFrom; i <= windowTo; i += 1) {
-        const entry = textOf(safeLines[i]);
+        const entry = textOf(safeLines[i], showInterlude && i === lineIndex);
         if (entry) windowLines.push({ index: i, ...entry });
     }
     const withWindow = (value) => ({ ...value, lines: windowLines });
@@ -411,17 +412,48 @@ const readContext = (lines, lineIndex) => {
  * 1.8.1 逐字歌词：把宿主的 words 收窄成页面要的最小形状。
  * 宿主保证 `FoliumLine.words` 一定存在（mods/folium.d.ts:136：没有词级时间的行就是「整行一个词」），
  * 所以这里不做 null 特判 —— 词数 < 2 时由页面自行退回整行渲染。
- * 只带 text 与 startTime：染色只看「到没到这个词的起点」。
+ * 带上 text、startTime 与 endTime（若有音节 syllables 则展开），供平滑渐变扫过效果按词时长插值。
  */
-const projectWords = (words) => {
+const projectWords = (words, lineEndTime) => {
     if (!Array.isArray(words) || words.length === 0) return null;
     const out = [];
     for (const word of words) {
         if (!word || typeof word.text !== 'string') continue;
-        const start = Number(word.startTime);
-        out.push({ text: word.text, startTime: Number.isFinite(start) ? start : 0 });
+        if (Array.isArray(word.syllables) && word.syllables.length > 0) {
+            for (const syl of word.syllables) {
+                if (!syl || typeof syl.text !== 'string') continue;
+                const space = syl.endsWithSpace && !/\s$/u.test(syl.text) ? ' ' : '';
+                const start = Number(syl.startTime);
+                const end = Number(syl.endTime);
+                out.push({
+                    text: syl.text + space,
+                    startTime: Number.isFinite(start) ? start : 0,
+                    endTime: Number.isFinite(end) ? end : null,
+                });
+            }
+            if (/\s$/u.test(word.text) && out.length > 0 && !/\s$/u.test(out[out.length - 1].text)) {
+                out[out.length - 1].text += ' ';
+            }
+        } else {
+            const start = Number(word.startTime);
+            const end = Number(word.endTime);
+            out.push({
+                text: word.text,
+                startTime: Number.isFinite(start) ? start : 0,
+                endTime: Number.isFinite(end) ? end : null,
+            });
+        }
     }
-    return out.length ? out : null;
+    if (!out.length) return null;
+    const fallbackLineEnd = Number.isFinite(Number(lineEndTime)) ? Number(lineEndTime) : null;
+    for (let i = 0; i < out.length; i += 1) {
+        const cur = out[i];
+        if (cur.endTime === null || cur.endTime <= cur.startTime) {
+            const nextStart = i + 1 < out.length ? out[i + 1].startTime : fallbackLineEnd;
+            cur.endTime = nextStart !== null && nextStart > cur.startTime ? nextStart : cur.startTime + 0.25;
+        }
+    }
+    return out;
 };
 
 const readLine = (folium, lines, index, time) => {
@@ -448,7 +480,7 @@ const readLine = (folium, lines, index, time) => {
         startTime: line.startTime,
         endTime: line.endTime,
         // 1.8.1：逐字歌词用。context 里的行不带（±20 句都带会把 payload 撑大几十倍）。
-        words: projectWords(line.words),
+        words: projectWords(line.words, line.endTime),
     };
 };
 
@@ -1242,6 +1274,28 @@ const buildSettingsSection = () => ({
             defaultValue: false,
         },
         {
+            key: 'karaokeSmooth',
+            type: 'boolean',
+            label: L('逐字平滑过渡', 'Smooth word transition'),
+            description: L(
+                '开启后每个字按演唱时长从左到右柔和渐变扫过；关闭则恢复为一个字一个字直接切换。',
+                'Sweeps each word smoothly from left to right over its duration instead of snapping word by word.',
+            ),
+            group: L('通用', 'Shared'),
+            defaultValue: true,
+        },
+        {
+            key: 'showInterlude',
+            type: 'boolean',
+            label: L('显示间奏省略号', 'Show interlude ellipsis'),
+            description: L(
+                '开启后在前奏和较长间奏等待阶段显示省略号（......）；关闭则在间奏期间继续停留在上一句歌词。',
+                'Shows the waiting ellipsis (......) during intros and interludes; turn off to hold the previous lyric line instead.',
+            ),
+            group: L('通用', 'Shared'),
+            defaultValue: true,
+        },
+        {
             key: 'sungColor',
             type: 'color',
             label: L('已唱字颜色', 'Sung word color'),
@@ -1407,8 +1461,10 @@ const readConfigFromHandle = (handle) => {
             border: values.border !== false,
             pausedDim: values.pausedDim === true,
             backdrop: values.backdrop === true,
-            // 1.8.1 逐字染色：默认关，只有明确 true 才开。
+            // 1.8.1 逐字染色：默认关，只有明确 true 才开；平滑过渡默认开，只有明确 false 才关。
             karaoke: values.karaoke === true,
+            karaokeSmooth: values.karaokeSmooth !== false,
+            showInterlude: (showInterlude = values.showInterlude !== false),
             sungColor: typeof values.sungColor === 'string' ? values.sungColor : '#7dd3fc',
             unsungOpacity: toNumber(values.unsungOpacity, 0.55),
         },
