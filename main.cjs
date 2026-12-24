@@ -71,6 +71,7 @@
 'use strict';
 
 const { app, BrowserWindow, ipcMain, screen, shell } = require('electron');
+const { spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
@@ -353,6 +354,8 @@ const ACTION_REQUEST_CONFIG = 'request-config';
 const RPC_TOGGLE_PIN = 'toggle-pin';
 // 主进程 → 页面：把配置下发进窗口页面（字号、字体、外观）。
 const IPC_CONFIG = 'lyric-float:config';
+// 主进程 → 页面：完全鼠标穿透态（隐藏取消锁定 / 退出穿透按钮且整窗不响应悬停）。
+const IPC_FULL_PASSTHROUGH = 'lyric-float:full-passthrough';
 
 const SURFACE_MODES = ['auto', 'dark', 'light', 'transparent'];
 const FONT_MODES = ['system', 'theme'];
@@ -389,16 +392,24 @@ const DEFAULT_CONFIG = {
         border: true,
         pausedDim: false,
         backdrop: false,
+        fullClickThrough: false,
+        autoFullClickThroughOnFullscreen: false,
         // 1.7.14：每秒重申置顶 + 重绘一帧，避免被无边框全屏窗口盖住 / 露出来是旧帧。
         keepOnTop: true,
         // 1.8.1 逐字染色：默认关（1.5.0 那次默认开启的直接后果是「没词级时间的歌看起来像坏了」）。
+        followThemeColor: true,
+        emotionColoring: true,
+        emotionCharMatch: true,
         karaoke: false,
+        karaokeSmooth: true,
         sungColor: '#7dd3fc',
         unsungOpacity: 0.55,
     },
     desktop: {
         // 1.6.2 起默认开启：用户要的就是「长句能读完」，默认关的话打开设置也看不出变化。
         marquee: true,
+        // Folia 主窗口在前台时自动隐藏桌面歌词（默认关，避免初次打开设置调样式时看不到歌词）。
+        hideWhenFoliaFocused: false,
     },
     window: {},
 };
@@ -450,17 +461,26 @@ const normalizeConfig = (raw) => {
     config.shared.border = sharedSource.border !== false;
     config.shared.pausedDim = sharedSource.pausedDim === true;
     config.shared.backdrop = sharedSource.backdrop === true;
+    config.shared.fullClickThrough = sharedSource.fullClickThrough === true;
+    config.shared.autoFullClickThroughOnFullscreen = sharedSource.autoFullClickThroughOnFullscreen === true;
     // 1.8.4：置顶改成恒定行为（每秒重申一次），不再提供开关；老存档里的 false 也不再生效。
     config.shared.keepOnTop = true;
-    // 1.8.1 逐字染色：开关默认关；已唱色只认 #rrggbb；未唱透明度夹在 0.2–1（0 会让整句消失）。
+    // 1.8.1 逐字染色：开关默认关；平滑过渡与主题色/情绪词默认开；已唱色只认 #rrggbb；未唱透明度夹在 0.2–1。
+    config.shared.followThemeColor = sharedSource.followThemeColor !== false;
+    config.shared.emotionColoring = sharedSource.emotionColoring !== false;
+    config.shared.emotionCharMatch = sharedSource.emotionCharMatch !== false;
     config.shared.karaoke = sharedSource.karaoke === true;
+    config.shared.karaokeSmooth = sharedSource.karaokeSmooth !== false;
     if (typeof sharedSource.sungColor === 'string') {
         const sungColor = sharedSource.sungColor.trim().toLowerCase();
         if (/^#[0-9a-f]{6}$/.test(sungColor)) config.shared.sungColor = sungColor;
     }
     const unsungOpacity = toFiniteNumber(sharedSource.unsungOpacity);
     if (unsungOpacity !== null) config.shared.unsungOpacity = clampNumber(unsungOpacity, 0.2, 1);
-    if (desktopSource) config.desktop.marquee = desktopSource.marquee === true;
+    if (desktopSource) {
+        config.desktop.marquee = desktopSource.marquee === true;
+        config.desktop.hideWhenFoliaFocused = desktopSource.hideWhenFoliaFocused === true;
+    }
     return config;
 };
 
@@ -698,6 +718,146 @@ const overlapsTaskbar = (windowBounds) => screen.getAllDisplays().some((display)
  * 右：循环 / 排版 / 音量）+ 歌词原文 + 第二行（译文 / 罗马音）。
  * 整页可拖动（-webkit-app-region: drag），按钮和滑块单独设回 no-drag。
  */
+// 桌面歌词与悬浮窗歌词共用的情绪词匹配脚本（1:1 复刻 Folia wordColoring，支持 Unicode 重音字母与单字兜底）。
+const WORD_COLORING_SCRIPT = `
+const CJK_RE = /[\\u4e00-\\u9fa5\\u3040-\\u30ff\\uac00-\\ud7af]/;
+const normWordToken = (s) => s.toLowerCase().replace(/[^\\p{L}\\p{N}_]/gu, '');
+const validHex = (val) => (typeof val === 'string' && /^#[0-9a-f]{6}$/i.test(val.trim()) ? val.trim().toLowerCase() : '');
+
+const findWordColorMatches = (text, theme) => {
+    const list = theme && Array.isArray(theme.wordColors) ? theme.wordColors : null;
+    if (!text || config.shared.emotionColoring === false || !list || list.length === 0) return [];
+    const compiled = [];
+    for (const entry of list) {
+        if (!entry || typeof entry !== 'object') continue;
+        const word = typeof entry.word === 'string' ? entry.word.trim() : '';
+        const color = validHex(entry.color);
+        if (!word || !color) continue;
+        if (CJK_RE.test(word)) {
+            compiled.push({ color, cjkPhrases: [word], latinWords: [], priority: word.length });
+        } else {
+            const parts = word.split(/\\s+/).map(normWordToken).filter(Boolean);
+            if (parts.length > 0) {
+                compiled.push({ color, cjkPhrases: [], latinWords: parts, priority: Math.max(...parts.map((p) => p.length)) });
+            }
+        }
+    }
+    if (compiled.length === 0) return [];
+    const raw = [];
+    const latinMap = new Map();
+    for (const rule of compiled) {
+        for (const phrase of rule.cjkPhrases) {
+            let pos = 0;
+            while (pos < text.length) {
+                const idx = text.indexOf(phrase, pos);
+                if (idx < 0) break;
+                raw.push({ start: idx, end: idx + phrase.length, color: rule.color, priority: rule.priority });
+                pos = idx + Math.max(phrase.length, 1);
+            }
+        }
+        for (const w of rule.latinWords) {
+            const prev = latinMap.get(w);
+            if (!prev || rule.priority > prev.priority) latinMap.set(w, { color: rule.color, priority: rule.priority });
+        }
+    }
+    if (latinMap.size > 0) {
+        const re = /[\\p{L}\\p{N}_]+/gu;
+        let m;
+        while ((m = re.exec(text)) !== null) {
+            if (CJK_RE.test(m[0])) continue;
+            const hit = latinMap.get(normWordToken(m[0]));
+            if (hit) raw.push({ start: m.index, end: m.index + m[0].length, color: hit.color, priority: hit.priority });
+        }
+    }
+    const chosen = [];
+    raw.sort((a, b) => b.priority - a.priority || a.start - b.start || a.end - b.end);
+    for (const item of raw) {
+        if (!chosen.some((c) => c.start < item.end && item.start < c.end)) chosen.push(item);
+    }
+    chosen.sort((a, b) => a.start - b.start || a.end - b.end);
+    return chosen;
+};
+
+const resolveTokenWordColor = (token, theme) => {
+    const list = theme && Array.isArray(theme.wordColors) ? theme.wordColors : null;
+    if (!token || config.shared.emotionColoring === false || !list || list.length === 0) return '';
+    const trimmed = String(token).trim();
+    if (!trimmed) return '';
+    const isCjk = CJK_RE.test(trimmed);
+    if (isCjk && config.shared.emotionCharMatch === false) return '';
+    const normTok = isCjk ? '' : normWordToken(trimmed);
+    if (!isCjk && !normTok) return '';
+    for (const entry of list) {
+        if (!entry || typeof entry !== 'object') continue;
+        const word = typeof entry.word === 'string' ? entry.word.trim() : '';
+        const color = validHex(entry.color);
+        if (!word || !color) continue;
+        if (isCjk) {
+            if (word.includes(trimmed)) return color;
+        } else {
+            const parts = word.split(/\\s+/).map(normWordToken).filter(Boolean);
+            if (parts.includes(normTok)) return color;
+        }
+    }
+    return '';
+};
+
+const renderEmotionPlainText = (container, text, theme) => {
+    const list = theme && Array.isArray(theme.wordColors) ? theme.wordColors : null;
+    if (!text || config.shared.emotionColoring === false || !list || list.length === 0) {
+        container.textContent = text;
+        return;
+    }
+    const matches = findWordColorMatches(text, theme);
+    const charFallback = config.shared.emotionCharMatch !== false;
+    if (!charFallback && matches.length === 0) {
+        container.textContent = text;
+        return;
+    }
+    const appendWithTokenFallback = (segment) => {
+        if (!segment) return;
+        if (!charFallback) {
+            container.appendChild(document.createTextNode(segment));
+            return;
+        }
+        let buf = '';
+        const flush = () => {
+            if (buf) {
+                container.appendChild(document.createTextNode(buf));
+                buf = '';
+            }
+        };
+        const tokens = segment.match(/[\\u4e00-\\u9fa5\\u3040-\\u30ff\\uac00-\\ud7af]|[\\p{L}\\p{N}_']+|[^\\u4e00-\\u9fa5\\u3040-\\u30ff\\uac00-\\ud7af\\p{L}\\p{N}_']+/gu) || [segment];
+        for (const tok of tokens) {
+            const color = resolveTokenWordColor(tok, theme);
+            if (color) {
+                flush();
+                const span = document.createElement('span');
+                span.className = 'emotion-word';
+                span.style.setProperty('--emotion-color', color);
+                span.textContent = tok;
+                container.appendChild(span);
+            } else {
+                buf += tok;
+            }
+        }
+        flush();
+    };
+    container.textContent = '';
+    let pos = 0;
+    for (const m of matches) {
+        if (m.start > pos) appendWithTokenFallback(text.slice(pos, m.start));
+        const span = document.createElement('span');
+        span.className = 'emotion-word';
+        span.style.setProperty('--emotion-color', m.color);
+        span.textContent = text.slice(m.start, m.end);
+        container.appendChild(span);
+        pos = m.end;
+    }
+    if (pos < text.length) appendWithTokenFallback(text.slice(pos));
+};
+`;
+
 const WIDGET_HTML = `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -766,6 +926,22 @@ const WIDGET_HTML = `<!DOCTYPE html>
     body.pinned {
         -webkit-app-region: no-drag;
     }
+    /* 完全鼠标穿透：整窗不拖动、不铺悬停底色、彻底隐藏控制条与「取消锁定」按钮。 */
+    body.full-passthrough {
+        -webkit-app-region: no-drag;
+    }
+    body.full-passthrough .widget {
+        background: transparent !important;
+        border-color: transparent !important;
+    }
+    body.full-passthrough .controls,
+    body.full-passthrough #pin,
+    body.full-passthrough #close,
+    body.full-passthrough #surface {
+        opacity: 0 !important;
+        visibility: hidden !important;
+        pointer-events: none !important;
+    }
     /*
      * 歌词区仍然垂直居中，但整块往下压了一点（上内边距 33px）：用户要求「离顶部按钮再远一点、
      * 底部空白砍掉」——顶部控制条是绝对定位的浮层，不占布局，所以只能靠这里的内边距把歌词推下去。
@@ -807,8 +983,9 @@ const WIDGET_HTML = `<!DOCTYPE html>
         overflow: hidden;
         text-overflow: ellipsis;
         /* 窗口背景可能是任意壁纸（甚至纯白），所以歌词要自带一圈暗描边保证可读。 */
-        /* 1.7.15：文字颜色可自定义（默认白，观感与之前一致）。 */
+        /* 1.7.15：文字颜色可自定义（默认白，观感与之前一致），支持跟随主题平滑过渡。 */
         color: var(--lyric-color, #ffffff);
+        transition: color 0.45s ease;
         text-shadow: 0 1px 2px rgba(0, 0, 0, 0.9), 0 2px 12px rgba(0, 0, 0, 0.6);
     }
     /* 译文行单独覆盖字号与字重（原文见上面的合并规则）。 */
@@ -831,17 +1008,48 @@ const WIDGET_HTML = `<!DOCTYPE html>
         font: inherit;
         will-change: transform;
     }
-    /* 1.8.1 逐字染色：每个词一个 span，只在「已唱 / 未唱」两态之间切 class，
-       颜色与透明度都来自 CSS 变量（和 1.5.0 的做法一致，避免每帧写行内样式）。 */
+    /* 1.8.1 逐字染色：平滑模式下底层 .word 在三态间保持一致的单层原生阴影，
+       ::after 全程 text-shadow: none，is-sweeping 扫到 100% 后 is-sung 保留同层 ::after（仅撤 mask），
+       确保扫过中与扫完后像素级一致，不额外加阴影、也不出现描边/阴影跳变。 */
     .word {
-        transition: color 0.1s linear, opacity 0.1s linear;
+        position: relative;
+        display: inline-block;
+        vertical-align: baseline;
+        white-space: pre;
+        transition: none;
     }
-    .word.is-unsung {
-        opacity: var(--unsung-opacity, 0.55);
+    body[data-karaoke-smooth="false"] .word {
+        transition: color 0.1s linear;
     }
+    .word.is-unsung,
+    .word.is-sweeping,
     .word.is-sung {
-        color: var(--sung-color, #7dd3fc);
+        color: color-mix(in srgb, var(--lyric-color, #ffffff) calc(var(--unsung-opacity, 0.55) * 100%), transparent);
         opacity: 1;
+    }
+    body[data-karaoke-smooth="false"] .word.is-sung {
+        color: var(--word-sung-color, var(--sung-color, #7dd3fc));
+    }
+    .emotion-word {
+        color: var(--emotion-color, var(--lyric-color, #ffffff));
+        transition: color 0.45s ease;
+    }
+    .word.is-sweeping::after,
+    .word.is-sung::after {
+        content: attr(data-text);
+        position: absolute;
+        inset: 0;
+        white-space: pre;
+        pointer-events: none;
+        color: var(--word-sung-color, var(--sung-color, #7dd3fc));
+        text-shadow: none;
+    }
+    .word.is-sweeping::after {
+        -webkit-mask-image: linear-gradient(90deg, #000 0%, #000 calc(var(--p, 0%) - 14%), transparent calc(var(--p, 0%) + 14%), transparent 100%);
+        mask-image: linear-gradient(90deg, #000 0%, #000 calc(var(--p, 0%) - 14%), transparent calc(var(--p, 0%) + 14%), transparent 100%);
+    }
+    body[data-karaoke-smooth="false"] .word.is-sung::after {
+        content: none;
     }
     /* 滚动中改成左对齐：从句子开头读起，滚到最后一段时刚好停在眼眶里。
        已经滚到底（is-scrolled-end）就交还给居中，免得滚动结束那一刻文字突然跳一下。 */
@@ -936,10 +1144,7 @@ const WIDGET_HTML = `<!DOCTYPE html>
         pointer-events: none;
         transition: opacity 0.18s ease;
     }
-    body.hover:not(.pinned) #surface,
-    /* 1.8.6：显示握手期间（body.showing）控制条是提前展开的，如果切换键不跟着展开，
-       就会看到「切回桌面歌词的一瞬间其它按钮都在、只有切换键不在」。两者必须同进同出。 */
-    body.showing:not(.pinned) #surface {
+    body.hover:not(.pinned) #surface {
         opacity: 1;
         pointer-events: auto;
     }
@@ -1163,20 +1368,6 @@ const WIDGET_HTML = `<!DOCTYPE html>
         background: rgba(8, 22, 36, 0.78);
     }
     /*
-     * 1.5.2 显示握手中（body.showing）：窗口还没上屏，页面正在等当下这一帧。
-     * 控制条按悬停效果提前显出来 —— 上一帧画面里控制条是收起的，上屏时若还没展开，
-     * 看起来就是「先闪一下光秃秃的旧歌词、再浮出控制条」。
-     * 这几十毫秒里整窗是穿透的（见 IPC_IGNORE_HINT），显出来也点不到。
-     */
-    body.showing .widget {
-        background-color: rgba(8, 22, 36, var(--surface-alpha, 0.58));
-        border-color: rgba(125, 211, 252, var(--border-alpha, 0.08));
-    }
-    body.showing .controls {
-        transform: none;
-        opacity: 1;
-    }
-    /*
      * 1.8.9 显示握手中（body.show-pending）：把歌词区压住。
      * 只在「窗口本来不可见」时挂上，收到这次显示之后的第一帧有效快照再摘掉。
      * 于是任何兜底提前上屏最多是短暂空白，绝不会再露出上一个句子。
@@ -1201,8 +1392,6 @@ const WIDGET_HTML = `<!DOCTYPE html>
         transition: opacity 0.18s ease;
     }
     body.hover:not(.pinned) #close,
-    /* 1.8.6：同 #surface —— 显示握手期间控制条提前展开，× 也要一起出现，否则「一半按钮在、一半不在」。 */
-    body.showing:not(.pinned) #close,
     body:not(.pinned) #close:focus-visible {
         opacity: 1;
         pointer-events: auto;
@@ -1356,6 +1545,26 @@ let config = {
 };
 
 const SYSTEM_FONT_STACK = "'Microsoft YaHei UI', 'PingFang SC', 'Noto Sans CJK SC', system-ui, sans-serif";
+${WORD_COLORING_SCRIPT}
+const resolveThemeColors = (theme) => {
+    const customBase = validHex(config.shared.lyricColor) || '#ffffff';
+    const customSung = validHex(config.shared.sungColor) || '#7dd3fc';
+    if (config.shared.followThemeColor === false || !theme) {
+        return { baseColor: customBase, sungColor: customSung };
+    }
+    const baseColor = validHex(theme.primaryColor) || customBase;
+    const sungColor = validHex(theme.accentColor) || validHex(theme.secondaryColor) || customSung;
+    return { baseColor, sungColor };
+};
+
+const applyThemeColors = (theme) => {
+    const { baseColor, sungColor } = resolveThemeColors(theme);
+    const style = document.documentElement.style;
+    style.setProperty('--lyric-color', baseColor);
+    style.setProperty('--sung-color', sungColor);
+    if (els.line) els.line.style.color = baseColor;
+    if (els.trans) els.trans.style.color = baseColor;
+};
 
 /**
  * 把配置写成 CSS 变量 / body[data-*]：外观全走 CSS，渲染逻辑不用到处判断。
@@ -1388,20 +1597,15 @@ const applyConfig = (next) => {
     style.setProperty('--surface-alpha', String(current.surfaceOpacity));
     style.setProperty('--border-alpha', current.border ? '0.08' : '0');
     // 1.7.15：桌面歌词文字颜色。CSS 变量 + 内联双保险（悬浮窗那边踩过「设置改了不生效」）。
-    const lyricColor = /^#[0-9a-f]{6}$/i.test(String(current.lyricColor || '')) ? String(current.lyricColor).toLowerCase() : '#ffffff';
-    style.setProperty('--lyric-color', lyricColor);
-    if (els.line) els.line.style.color = lyricColor;
-    if (els.trans) els.trans.style.color = lyricColor;
-    // 1.8.1 逐字染色：已唱色只认 #rrggbb，未唱透明度夹在 0.2–1（和 main 侧 normalizeConfig 一致）。
-    const sungColor = /^#[0-9a-f]{6}$/i.test(String(current.sungColor || '')) ? String(current.sungColor).toLowerCase() : '#7dd3fc';
+    applyThemeColors(lastPayload && lastPayload.theme);
     const unsungOpacity = Number.isFinite(Number(current.unsungOpacity))
         ? Math.min(1, Math.max(0.2, Number(current.unsungOpacity)))
         : 0.55;
-    style.setProperty('--sung-color', sungColor);
     style.setProperty('--unsung-opacity', String(unsungOpacity));
     document.body.dataset.surface = current.surface;
     document.body.dataset.backdrop = String(current.backdrop === true);
     document.body.dataset.pausedDim = String(current.pausedDim === true);
+    document.body.dataset.karaokeSmooth = String(current.karaokeSmooth !== false);
     applyFontFamily(lastPayload && lastPayload.theme);
     // 1.6.1 长句滚动开关：先挂类让 CSS 立刻生效，再按新字号重排这一句的滚动。
     // 关掉时 remeasureLyrics 里的 resetMarquee 会把平移和临时字号一并清掉。
@@ -1459,15 +1663,33 @@ const stopKaraoke = () => {
 
 const karaokeNow = () => (karaoke ? karaoke.base + (performance.now() - karaoke.startedAt) / 1000 : 0);
 
-/** 只切「已唱 / 未唱」两个 class，颜色与透明度交给 CSS 变量。 */
+/** 按当前词时间更新状态：平滑模式下在 [start, end] 内柔和渐变扫过，否则退回两态切换。 */
 const paintKaraokeAt = (time) => {
     if (!karaoke) return;
+    const smooth = config.shared.karaokeSmooth !== false;
     for (const item of karaoke.spans) {
-        const sung = time >= item.start;
-        if (sung === item.sung) continue;
-        item.sung = sung;
-        item.el.classList.toggle('is-sung', sung);
-        item.el.classList.toggle('is-unsung', !sung);
+        if (smooth && item.end > item.start + 0.01 && time > item.start && time < item.end) {
+            const ratio = (time - item.start) / (item.end - item.start);
+            const pct = Math.round((-14 + ratio * 128) * 10) / 10;
+            if (item.state !== 'sweeping') {
+                item.state = 'sweeping';
+                item.el.classList.add('is-sweeping');
+                item.el.classList.remove('is-sung', 'is-unsung');
+            }
+            if (pct !== item.pct) {
+                item.pct = pct;
+                item.el.style.setProperty('--p', pct + '%');
+            }
+            continue;
+        }
+        const nextState = time >= (smooth ? item.end : item.start) ? 'sung' : 'unsung';
+        if (nextState === item.state) continue;
+        item.state = nextState;
+        item.pct = null;
+        item.el.style.removeProperty('--p');
+        item.el.classList.remove('is-sweeping');
+        item.el.classList.toggle('is-sung', nextState === 'sung');
+        item.el.classList.toggle('is-unsung', nextState === 'unsung');
     }
 };
 
@@ -1511,8 +1733,7 @@ const paintSecondFollow = (progress) => {
         els.trans.style.opacity = '';
         return;
     }
-    const sungColor = /^#[0-9a-f]{6}$/i.test(String(config.shared.sungColor || '')) ? String(config.shared.sungColor).toLowerCase() : '#7dd3fc';
-    const baseColor = /^#[0-9a-f]{6}$/i.test(String(config.shared.lyricColor || '')) ? String(config.shared.lyricColor).toLowerCase() : '#ffffff';
+    const { baseColor, sungColor } = resolveThemeColors(lastPayload && lastPayload.theme);
     const unsungOpacity = Number.isFinite(Number(config.shared.unsungOpacity))
         ? Math.min(1, Math.max(0.2, Number(config.shared.unsungOpacity)))
         : 0.55;
@@ -1528,20 +1749,42 @@ const renderKaraokeLine = (line, payload, receivedAt) => {
         stopKaraoke();
         return false;
     }
-    const key = String(line.text || '') + '|' + words.map((word) => word.startTime).join(',');
+    const wcSig = config.shared.emotionColoring !== false && payload && payload.theme && Array.isArray(payload.theme.wordColors)
+        ? (config.shared.emotionCharMatch !== false ? 'c1|' : 'c0|') + payload.theme.wordColors.map((w) => w.word + ':' + w.color).join(',')
+        : '';
+    const key = String(line.text || '') + '|' + words.map((word) => word.startTime).join(',') + '|' + wcSig;
     // 1.8.9：span 被别的路径（显示握手清字、重新渲染）摘出 DOM 后，key 还是同一个，
     // 只重设基准就会画在已经脱离文档的节点上 → 原文空白。这里补一道 isConnected 保险。
     const detached = Boolean(karaoke && karaoke.spans.length && !karaoke.spans[0].el.isConnected);
     if (!karaoke || detached || karaoke.key !== key) {
         stopKaraoke();
         els.lineTrack.textContent = '';
+        const fullJoined = words.map((w) => w.text).join('');
+        const wcMatches = findWordColorMatches(fullJoined, payload && payload.theme);
         const spans = [];
+        let charOffset = 0;
+        let matchIdx = 0;
         for (const word of words) {
+            const wStart = charOffset;
+            const wEnd = charOffset + word.text.length;
+            charOffset = wEnd;
+            while (matchIdx < wcMatches.length && wcMatches[matchIdx].end <= wStart) matchIdx += 1;
+            const hit = wcMatches[matchIdx];
             const span = document.createElement('span');
             span.className = 'word is-unsung';
             span.textContent = word.text;
+            span.dataset.text = word.text;
+            const wordColor = (hit && hit.start < wEnd && wStart < hit.end)
+                ? hit.color
+                : resolveTokenWordColor(word.text, payload && payload.theme);
+            if (wordColor) {
+                span.style.setProperty('--word-sung-color', wordColor);
+            }
             els.lineTrack.appendChild(span);
-            spans.push({ el: span, start: word.startTime, sung: false });
+            const end = Number.isFinite(Number(word.endTime)) && Number(word.endTime) > word.startTime
+                ? Number(word.endTime)
+                : word.startTime;
+            spans.push({ el: span, start: word.startTime, end, state: 'unsung', pct: null });
         }
         karaoke = { key, spans, base: lyricNowFrom(payload, receivedAt), startedAt: performance.now(), raf: 0 };
     } else {
@@ -1827,7 +2070,7 @@ const lyricTextOf = (payload) => {
     const status = payload && payload.lineStatus;
     const hasSong = Boolean(payload && payload.song);
     const notStopped = Boolean(payload) && payload.state !== 'stopped';
-    if (hasSong && notStopped && status === 'none') return NO_LYRIC_TEXT;
+    if (hasSong && notStopped && status === 'none') return '';
     if (hasSong && status === 'upcoming') return UPCOMING_TEXT;
     return typeof line.text === 'string' ? line.text : WAITING_TEXT;
 };
@@ -1852,9 +2095,10 @@ const render = (payload, receivedAt) => {
     );
     // 1.6.7：没歌词 / 还没到第一句时换文案；其余（含空字符串）都用快照里的文本。
     // 1.8.1：逐字染色开启且有词级时间时，轨道里改成「每个词一个 span」；否则整行文本。
+    applyThemeColors(payload.theme);
     if (!(karaokeEnabled() && line.index >= 0 && renderKaraokeLine(line, payload, receivedAt))) {
         stopKaraoke();
-        els.lineTrack.textContent = lyricTextOf(payload);
+        renderEmotionPlainText(els.lineTrack, lyricTextOf(payload), payload.theme);
     }
     // 暂停变淡要知道播放状态；只认 playing，其他都当暂停。
     document.body.dataset.playback = typeof payload.state === 'string' ? payload.state : 'paused';
@@ -1989,12 +2233,11 @@ let showTimer = null;
 let showReleaseTimer = null;
 // 1.8.9：这次显示握手已经重试过几次（见 waitForFreshFrame）。
 let showRetry = 0;
-// 1.5.6 铺底：applyShownStyle 挂上 body.showing（底色 + 控制条提前展开），
-// releaseShownStyle 在上屏之后的第一帧快照里撤掉，交还给悬停规则。
+// 显示握手不再强制挂 body.showing 铺深色底与控制条，避免恢复显示时闪出半透明黑底；
+// 同时清掉残留 hover 态，由悬停轮询在鼠标真正移入时再自然显示底色与按钮。
 const applyShownStyle = () => {
-    document.body.classList.add('showing');
+    document.body.classList.remove('showing', 'hover');
 };
-// 上屏已经完成、快照也画上去了：这时才把铺底撤掉，交还给悬停规则（见 IPC_DATA 监听）。
 const releaseShownStyle = () => {
     if (shownPending) return;
     document.body.classList.remove('showing');
@@ -2200,11 +2443,18 @@ applyPinState();
 // 主进程每 80ms 用光标位置算一次「在不在窗口上」，从这里推过来（拖拽区收不到鼠标事件）；
 // 页面自己的 mouseenter/mouseleave 只在窗口不是拖拽区时才有效，保留作为即时补充。
 let hovered = false;
+let fullPassthrough = false;
 const setHovered = (next) => {
-    if (hovered === next) return;
-    hovered = next;
-    document.body.classList.toggle('hover', next);
+    const effective = fullPassthrough ? false : next;
+    if (hovered === effective) return;
+    hovered = effective;
+    document.body.classList.toggle('hover', effective);
 };
+ipcRenderer.on('${IPC_FULL_PASSTHROUGH}', (event, value) => {
+    fullPassthrough = value === true;
+    document.body.classList.toggle('full-passthrough', fullPassthrough);
+    if (fullPassthrough) setHovered(false);
+});
 ipcRenderer.on('${IPC_HOVER}', (event, value) => setHovered(value === true));
 window.addEventListener('mouseenter', () => setHovered(true));
 window.addEventListener('mouseleave', () => setHovered(false));
@@ -2587,10 +2837,42 @@ body[data-desktop="true"] .topbar { visibility: hidden; }
  * 等这一句唱完才回正中」。译文不参与横向滚动，这里显式拉回居中。
  */
 .row.current.is-scrolling .row-sub { text-align: center; }
-/* 1.8.1 逐字染色：只在「已唱 / 未唱」两态之间切 class，颜色与透明度来自 CSS 变量。 */
-.word { transition: color 0.1s linear, opacity 0.1s linear; }
-.word.is-unsung { opacity: var(--unsung-opacity, 0.55); }
-.word.is-sung { color: var(--sung-color, #7dd3fc); opacity: 1; }
+/* 1.8.1 逐字染色：平滑模式下底层 .word 全程保持一致的单层原生阴影，::after 全程无额外阴影且在 is-sung 保留，零跳变。 */
+.word {
+    position: relative;
+    display: inline-block;
+    vertical-align: baseline;
+    white-space: pre;
+    transition: none;
+}
+body[data-karaoke-smooth="false"] .word {
+    transition: color 0.1s linear;
+}
+.word.is-unsung,
+.word.is-sweeping,
+.word.is-sung {
+    color: color-mix(in srgb, var(--popup-color, #eaf6ff) calc(var(--unsung-opacity, 0.55) * 100%), transparent);
+    opacity: 1;
+}
+body[data-karaoke-smooth="false"] .word.is-sung { color: var(--word-sung-color, var(--sung-color, #7dd3fc)); }
+.emotion-word { color: var(--emotion-color, var(--popup-color, #eaf6ff)); transition: color 0.45s ease; }
+.word.is-sweeping::after,
+.word.is-sung::after {
+    content: attr(data-text);
+    position: absolute;
+    inset: 0;
+    white-space: pre;
+    pointer-events: none;
+    color: var(--word-sung-color, var(--sung-color, #7dd3fc));
+    text-shadow: none;
+}
+.word.is-sweeping::after {
+    -webkit-mask-image: linear-gradient(90deg, #000 0%, #000 calc(var(--p, 0%) - 14%), transparent calc(var(--p, 0%) + 14%), transparent 100%);
+    mask-image: linear-gradient(90deg, #000 0%, #000 calc(var(--p, 0%) - 14%), transparent calc(var(--p, 0%) + 14%), transparent 100%);
+}
+body[data-karaoke-smooth="false"] .word.is-sung::after {
+    content: none;
+}
 
 /* 桌面模式（点击穿透）下唯一可点的「退出」键：默认隐藏，光标压上来才亮。 */
 .playlist {
@@ -2667,6 +2949,15 @@ body[data-desktop="true"] .topbar { visibility: hidden; }
 }
 body[data-desktop="true"] #desktop-exit { display: grid; }
 body[data-desktop="true"][data-pointer="true"] #desktop-exit { opacity: 1; }
+body[data-full-passthrough="true"] { -webkit-app-region: no-drag; }
+body[data-full-passthrough="true"] .shell { background: transparent !important; border-color: transparent !important; }
+body[data-full-passthrough="true"] .topbar,
+body[data-full-passthrough="true"] .rail,
+body[data-full-passthrough="true"] #desktop-exit {
+    opacity: 0 !important;
+    visibility: hidden !important;
+    pointer-events: none !important;
+}
 </style>
 </head>
 <body>
@@ -2724,6 +3015,7 @@ const IPC_POPUP_PINNED = '${IPC_POPUP_PINNED}';
 const IPC_POPUP_DESKTOP = '${IPC_POPUP_DESKTOP}';
 const IPC_POPUP_POINTER = '${IPC_POPUP_POINTER}';
 const IPC_POPUP_HOVER = '${IPC_POPUP_HOVER}';
+const IPC_FULL_PASSTHROUGH = '${IPC_FULL_PASSTHROUGH}';
 const IPC_POPUP_LAYOUT = '${IPC_POPUP_LAYOUT}';
 const IPC_POPUP_TOAST = '${IPC_POPUP_TOAST}';
 const IPC_POPUP_PLAYLIST = '${IPC_POPUP_PLAYLIST}';
@@ -2791,7 +3083,28 @@ let lastVolumeSent = null;
 // 1.9.1：手输音量期间不接收回推帧的音量覆盖。
 let volumeEditing = false;
 let popupLayout = 'text';
-let config = { shared: { popupFontSize: ${POPUP_FONT_SIZE_DEFAULT}, popupColor: '#eaf6ff', karaoke: false, sungColor: '#7dd3fc', unsungOpacity: 0.55 } };
+let config = { shared: { popupFontSize: ${POPUP_FONT_SIZE_DEFAULT}, popupColor: '#eaf6ff', fontMode: 'system', followThemeColor: true, emotionColoring: true, emotionCharMatch: true, karaoke: false, karaokeSmooth: true, sungColor: '#7dd3fc', unsungOpacity: 0.55 } };
+const POPUP_SYSTEM_FONT_STACK = "'Microsoft YaHei UI', 'PingFang SC', 'Noto Sans CJK SC', system-ui, sans-serif";
+${WORD_COLORING_SCRIPT}
+const resolvePopupThemeColors = (theme) => {
+    const customBase = validHex(config.shared.popupColor) || '#eaf6ff';
+    const customSung = validHex(config.shared.sungColor) || '#7dd3fc';
+    if (config.shared.followThemeColor === false || !theme) {
+        return { baseColor: customBase, sungColor: customSung };
+    }
+    const baseColor = validHex(theme.primaryColor) || customBase;
+    const sungColor = validHex(theme.accentColor) || validHex(theme.secondaryColor) || customSung;
+    return { baseColor, sungColor };
+};
+const applyPopupThemeColors = (theme) => {
+    const { baseColor, sungColor } = resolvePopupThemeColors(theme);
+    document.documentElement.style.setProperty('--sung-color', sungColor);
+    applyPopupColor(baseColor);
+};
+const applyPopupFontFamily = (theme) => {
+    const themeStack = theme && typeof theme.fontStack === 'string' ? theme.fontStack : '';
+    document.body.style.fontFamily = config.shared.fontMode === 'theme' && themeStack ? themeStack : POPUP_SYSTEM_FONT_STACK;
+};
 // 滚动歌词的几何量：每次 fitLayout 重算。
 let geometry = { size: 24, lineHeight: 36, gap: 23, lineUnit: 36, rows: 1 };
 // 上一次渲染窗口的起点与行数，用来算「这次该往哪边滑」。
@@ -2832,8 +3145,13 @@ const applyConfig = (next) => {
         shared: {
             popupFontSize: clamped,
             popupColor: color,
+            fontMode: shared.fontMode === 'theme' ? 'theme' : 'system',
+            followThemeColor: shared.followThemeColor !== false,
+            emotionColoring: shared.emotionColoring !== false,
+            emotionCharMatch: shared.emotionCharMatch !== false,
             // 1.8.1：逐字染色沿用同一套设置（两个窗口一起生效）。
             karaoke: shared.karaoke === true,
+            karaokeSmooth: shared.karaokeSmooth !== false,
             sungColor: typeof shared.sungColor === 'string' && /^#[0-9a-f]{6}$/i.test(shared.sungColor.trim())
                 ? shared.sungColor.trim().toLowerCase()
                 : '#7dd3fc',
@@ -2842,10 +3160,12 @@ const applyConfig = (next) => {
                 : 0.55,
         },
     };
-    document.documentElement.style.setProperty('--sung-color', config.shared.sungColor);
     document.documentElement.style.setProperty('--unsung-opacity', String(config.shared.unsungOpacity));
-    applyPopupColor(color);
+    document.body.dataset.karaokeSmooth = String(config.shared.karaokeSmooth !== false);
+    applyPopupFontFamily(lastPayload && lastPayload.theme);
+    applyPopupThemeColors(lastPayload && lastPayload.theme);
     fitLayout();
+    if (lastPayload) render(lastPayload);
 };
 
 const lyricTextOf = (payload) => {
@@ -2854,7 +3174,7 @@ const lyricTextOf = (payload) => {
     const status = typeof payload.lineStatus === 'string' ? payload.lineStatus : '';
     const hasSong = Boolean(payload.song);
     const stopped = payload.state === 'stopped';
-    if (hasSong && !stopped && status === 'none') return NO_LYRIC_TEXT;
+    if (hasSong && !stopped && status === 'none') return '';
     if (hasSong && !stopped && status === 'upcoming' && text === '') return UPCOMING_TEXT;
     if (hasSong && !stopped && status === 'upcoming' && text === WAITING_TEXT) return UPCOMING_TEXT;
     return text || WAITING_TEXT;
@@ -3023,12 +3343,30 @@ const popupKaraokeNow = () => (popupKaraoke ? popupKaraoke.base + (performance.n
 
 const paintPopupKaraokeAt = (time) => {
     if (!popupKaraoke) return;
+    const smooth = config.shared.karaokeSmooth !== false;
     for (const item of popupKaraoke.spans) {
-        const sung = time >= item.start;
-        if (sung === item.sung) continue;
-        item.sung = sung;
-        item.el.classList.toggle('is-sung', sung);
-        item.el.classList.toggle('is-unsung', !sung);
+        if (smooth && item.end > item.start + 0.01 && time > item.start && time < item.end) {
+            const ratio = (time - item.start) / (item.end - item.start);
+            const pct = Math.round((-14 + ratio * 128) * 10) / 10;
+            if (item.state !== 'sweeping') {
+                item.state = 'sweeping';
+                item.el.classList.add('is-sweeping');
+                item.el.classList.remove('is-sung', 'is-unsung');
+            }
+            if (pct !== item.pct) {
+                item.pct = pct;
+                item.el.style.setProperty('--p', pct + '%');
+            }
+            continue;
+        }
+        const nextState = time >= (smooth ? item.end : item.start) ? 'sung' : 'unsung';
+        if (nextState === item.state) continue;
+        item.state = nextState;
+        item.pct = null;
+        item.el.style.removeProperty('--p');
+        item.el.classList.remove('is-sweeping');
+        item.el.classList.toggle('is-sung', nextState === 'sung');
+        item.el.classList.toggle('is-unsung', nextState === 'unsung');
     }
 };
 
@@ -3075,8 +3413,7 @@ const paintPopupSecondFollow = (progress) => {
         row.style.opacity = '';
         return;
     }
-    const sungColor = /^#[0-9a-f]{6}$/i.test(String(config.shared.sungColor || '')) ? String(config.shared.sungColor).toLowerCase() : '#7dd3fc';
-    const baseColor = /^#[0-9a-f]{6}$/i.test(String(config.shared.popupColor || '')) ? String(config.shared.popupColor).toLowerCase() : '#eaf6ff';
+    const { baseColor, sungColor } = resolvePopupThemeColors(lastPayload && lastPayload.theme);
     const unsungOpacity = Number.isFinite(Number(config.shared.unsungOpacity))
         ? Math.min(1, Math.max(0.2, Number(config.shared.unsungOpacity)))
         : 0.55;
@@ -3085,24 +3422,46 @@ const paintPopupSecondFollow = (progress) => {
     row.style.opacity = String(unsungOpacity + (1 - unsungOpacity) * t);
 };
 
-/** 把当前行的文本换成「每个词一个 span」；没词级时间就保持整行文本。 */
+/** 把当前行的文本换成「每个词一个 span」；非逐字或无词级时间时也按主题 wordColors 着色情绪词。 */
 const paintCurrentKaraoke = (payload) => {
     stopPopupKaraoke();
-    if (config.shared.karaoke !== true) return;
-    const line = payload && payload.line ? payload.line : null;
-    const words = line && Array.isArray(line.words) ? line.words : null;
-    if (!words || words.length < 2) return;
     const view = els.rows && els.rows.querySelector('.row.current');
     const el = view && view.querySelector('.row-text');
     if (!el) return;
+    const line = payload && payload.line ? payload.line : null;
+    const words = line && Array.isArray(line.words) ? line.words : null;
+    if (config.shared.karaoke !== true || !words || words.length < 2) {
+        const plain = el.textContent || '';
+        if (plain) renderEmotionPlainText(el, plain, payload && payload.theme);
+        return;
+    }
     el.textContent = '';
+    const fullJoined = words.map((w) => w.text).join('');
+    const wcMatches = findWordColorMatches(fullJoined, payload && payload.theme);
     const spans = [];
+    let charOffset = 0;
+    let matchIdx = 0;
     for (const word of words) {
+        const wStart = charOffset;
+        const wEnd = charOffset + word.text.length;
+        charOffset = wEnd;
+        while (matchIdx < wcMatches.length && wcMatches[matchIdx].end <= wStart) matchIdx += 1;
+        const hit = wcMatches[matchIdx];
         const span = document.createElement('span');
         span.className = 'word is-unsung';
         span.textContent = word.text;
+        span.dataset.text = word.text;
+        const wordColor = (hit && hit.start < wEnd && wStart < hit.end)
+            ? hit.color
+            : resolveTokenWordColor(word.text, payload && payload.theme);
+        if (wordColor) {
+            span.style.setProperty('--word-sung-color', wordColor);
+        }
         el.appendChild(span);
-        spans.push({ el: span, start: word.startTime, sung: false });
+        const end = Number.isFinite(Number(word.endTime)) && Number(word.endTime) > word.startTime
+            ? Number(word.endTime)
+            : word.startTime;
+        spans.push({ el: span, start: word.startTime, end, state: 'unsung', pct: null });
     }
     popupKaraoke = { spans, base: popupLyricNow(payload), startedAt: performance.now(), raf: 0 };
     paintPopupKaraokeAt(popupKaraoke.base);
@@ -3221,6 +3580,8 @@ const paintRows = (payload) => {
 const render = (payload) => {
     if (!payload || typeof payload !== 'object') return;
     lastPayload = payload;
+    applyPopupFontFamily(payload.theme);
+    applyPopupThemeColors(payload.theme);
     paintRows(payload);
     // 1.8.1：暂停时收掉横向滚动与逐字染色的 rAF，恢复播放接着走。
     syncPopupMotion();
@@ -3556,7 +3917,16 @@ ipcRenderer.on(IPC_POPUP_POINTER, (event, on) => {
     document.body.dataset.pointer = on === true ? 'true' : 'false';
 });
 ipcRenderer.on(IPC_POPUP_HOVER, (event, on) => {
-    document.body.classList.toggle('hover', on === true);
+    const blocked = document.body.dataset.fullPassthrough === 'true';
+    document.body.classList.toggle('hover', !blocked && on === true);
+});
+ipcRenderer.on(IPC_FULL_PASSTHROUGH, (event, on) => {
+    const active = on === true;
+    document.body.dataset.fullPassthrough = active ? 'true' : 'false';
+    if (active) {
+        document.body.classList.remove('hover');
+        document.body.dataset.pointer = 'false';
+    }
 });
 
 /**
@@ -3683,6 +4053,11 @@ module.exports = function activate(api) {
         topmostTick: null,
         // 1.8.2：焦点监听是否已挂上（启动、重新上屏都会调 startTopmostWatch，靠它避免重复挂）。
         focusBound: false,
+        // 完全鼠标穿透（手动开启或全屏自动触发）与 Windows 全屏监听子进程。
+        fullPassthrough: false,
+        otherAppFullscreen: false,
+        fullscreenProc: null,
+        fullscreenTopmostTimer: null,
         // 正在 new 悬浮窗歌词窗口：构造期会同步触发 browser-window-created，用它把自己排除掉。
         creatingPopup: false,
     };
@@ -4302,8 +4677,8 @@ module.exports = function activate(api) {
     const showWidgetWindow = (force) => {
         const widgetWindow = state.win;
         cancelShownWait();
-        // 期间被关掉 / 被销毁 / 模组已停用：不再上屏。
-        if (!widgetWindow || widgetWindow.isDestroyed() || !state.widgetOpen || state.disposed) return;
+        // 期间被关掉 / 被销毁 / 模组已停用 / Folia 在前台需自动隐藏：不再上屏。
+        if (!widgetWindow || widgetWindow.isDestroyed() || !state.widgetOpen || state.disposed || shouldAutoHideDesktop()) return;
         try {
             widgetWindow.setIgnoreMouseEvents(true, { forward: true });
         } catch (error) {
@@ -4493,30 +4868,40 @@ module.exports = function activate(api) {
         trouble.lastError = '';
         trouble.lastWarnAt = 0;
     };
-    const reassertTopmost = () => {
-        // 1.8.4：改成「永远置顶」——用户要求无论锁定与否都保持顶置，不再跟随设置开关。
-        // 每秒重申一次置顶 + 强制重绘：moveTop() 是 SWP_NOACTIVATE（不抢焦点、不改尺寸），
-        // 重绘是给透明分层窗口补帧（被完全遮挡期间 DWM 可能停更，露出来会显示旧画面）。
-        // 独占全屏（D3D exclusive）绕开合成器，任何窗口都盖不上去 —— 那种情况只能让路。
+    const reassertTopmost = (options) => {
+        // 智能按需置顶：
+        // 日常轮询与普通切窗不再无条件 moveTop() / invalidate()，避免 DWM 分层透明重合成闪烁
+        // 以及每 1 秒抢占输入法候选框 / 右键菜单 Z-order；
+        // 仅当 isAlwaysOnTop() 确实丢失，或显式传入 forceMoveTop（如检测到全屏应用激活）时才补顶。
+        const forceMoveTop = Boolean(options && options.forceMoveTop);
+        const shouldRepaint = Boolean(options && options.repaint);
         for (const target of [state.win, state.popup]) {
             if (!target || target.isDestroyed() || !target.isVisible()) continue;
             const key = target === state.popup ? 'popup' : 'win';
             let error = null;
-            try {
-                if (!target.isAlwaysOnTop()) target.setAlwaysOnTop(true);
-                target.moveTop();
-            } catch (failure) {
-                // 单个窗口失败不影响另一个窗口，但要记下来（1.9.2）。
-                error = failure;
-            }
             let onTop = false;
             try {
                 onTop = target.isAlwaysOnTop();
             } catch (failure) {
-                error = error || failure;
+                error = failure;
+            }
+            const lostTopmost = !onTop;
+            if (lostTopmost) {
+                try {
+                    target.setAlwaysOnTop(true, 'screen-saver');
+                    target.moveTop();
+                    onTop = target.isAlwaysOnTop();
+                } catch (failure) {
+                    error = error || failure;
+                }
+            } else if (forceMoveTop) {
+                try {
+                    target.moveTop();
+                } catch (failure) {
+                    error = error || failure;
+                }
             }
             // 1.9.2：复核不过就做一次「硬重设」——先取消置顶再重新置顶，让 Windows 重写一遍 WS_EX_TOPMOST。
-            // 被全屏应用的顶层窗口压过之后、或窗口刚重建时，这一步比单纯重复 setAlwaysOnTop(true) 有效。
             if (!onTop) {
                 try {
                     target.setAlwaysOnTop(false);
@@ -4529,7 +4914,234 @@ module.exports = function activate(api) {
             }
             if (onTop) clearTopmostTrouble(key);
             else reportTopmostTrouble(key, error, onTop);
-            nudgeRepaintFor(target);
+            if (lostTopmost || shouldRepaint) nudgeRepaintFor(target);
+        }
+    };
+
+    const isFullPassthroughActive = () => Boolean(
+        (state.config.shared && state.config.shared.fullClickThrough === true)
+        || (state.config.shared
+            && state.config.shared.autoFullClickThroughOnFullscreen === true
+            && state.otherAppFullscreen === true),
+    );
+
+    const sendFullPassthroughToWindows = (active) => {
+        for (const target of [state.win, state.popup]) {
+            if (!target || target.isDestroyed()) continue;
+            try {
+                target.webContents.send(IPC_FULL_PASSTHROUGH, active);
+            } catch (error) {
+                // 页面未就绪或已销毁，did-finish-load 会补发。
+            }
+        }
+    };
+
+    const syncFullPassthrough = (force = false) => {
+        const active = isFullPassthroughActive();
+        if (!force && active === state.fullPassthrough) return active;
+        state.fullPassthrough = active;
+        sendFullPassthroughToWindows(active);
+        if (state.hoverTick) {
+            try {
+                state.hoverTick();
+            } catch (error) {
+                // 忽略单次同步异常
+            }
+        }
+        try {
+            popupHoverStep();
+        } catch (error) {
+            // popup 尚未创建或已销毁时忽略
+        }
+        api.log.info(LOG_PREFIX + ' 完全鼠标穿透状态更新', JSON.stringify({
+            active,
+            manual: Boolean(state.config.shared && state.config.shared.fullClickThrough),
+            autoOnFullscreen: Boolean(state.config.shared && state.config.shared.autoFullClickThroughOnFullscreen),
+            otherAppFullscreen: state.otherAppFullscreen,
+        }));
+        return active;
+    };
+
+    const stopFullscreenWatch = () => {
+        if (state.fullscreenTopmostTimer) {
+            clearTimeout(state.fullscreenTopmostTimer);
+            state.fullscreenTopmostTimer = null;
+        }
+        if (state.fullscreenProc) {
+            try {
+                state.fullscreenProc.kill();
+            } catch (error) {
+                // 忽略已退出进程
+            }
+            state.fullscreenProc = null;
+        }
+        state.otherAppFullscreen = false;
+    };
+
+    /**
+     * Windows 全屏应用检测（排除 Folia 自身、桌面与任务栏）：
+     * 单一常驻隐藏 PowerShell/C# 监听进程，每 500ms 轮询一次，仅在全屏状态变化时输出 1/0；
+     * 同时用于「全屏应用时自动开启完全鼠标穿透」以及「无边框全屏激活时按需补顶」。
+     */
+    const startFullscreenWatch = () => {
+        if (process.platform !== 'win32' || state.disposed || state.fullscreenProc) return;
+        const psScript = [
+            '$ErrorActionPreference = "SilentlyContinue"',
+            '$selfPid = ' + String(process.pid),
+            '$code = @"',
+            'using System;',
+            'using System.Text;',
+            'using System.Diagnostics;',
+            'using System.Threading;',
+            'using System.Runtime.InteropServices;',
+            'public class FsWatch {',
+            '  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }',
+            '  [StructLayout(LayoutKind.Sequential)] public struct MONITORINFO { public int cbSize; public RECT rcMonitor; public RECT rcWork; public uint dwFlags; }',
+            '  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();',
+            '  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);',
+            '  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);',
+            '  [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr h);',
+            '  [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int idx);',
+            '  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);',
+            '  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);',
+            '  [DllImport("user32.dll")] public static extern IntPtr MonitorFromWindow(IntPtr h, uint flags);',
+            '  [DllImport("user32.dll")] public static extern bool GetMonitorInfo(IntPtr m, ref MONITORINFO mi);',
+            '  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder sb, int max);',
+            '  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder sb, int max);',
+            '  [DllImport("shell32.dll")] public static extern int SHQueryUserNotificationState(out int state);',
+            '  static bool IsExcluded(string cls, string title) {',
+            '    if (cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd" || cls == "NotifyIconOverflowWindow" || cls == "DV2ControlHost") return true;',
+            '    if (cls == "Windows.UI.Core.CoreWindow" && (title == "Microsoft Text Input Application" || title == "Start" || title == "Search" || title == "Windows Default Lock Screen")) return true;',
+            '    return false;',
+            '  }',
+            '  static bool Check(uint selfPid) {',
+            '    IntPtr fg = GetForegroundWindow();',
+            '    if (fg == IntPtr.Zero || !IsWindowVisible(fg) || IsIconic(fg)) return false;',
+            '    uint pid = 0; GetWindowThreadProcessId(fg, out pid);',
+            '    if (pid == 0 || pid == selfPid) return false;',
+            '    var cb = new StringBuilder(128); GetClassName(fg, cb, 128);',
+            '    var tb = new StringBuilder(128); GetWindowText(fg, tb, 128);',
+            '    if (IsExcluded(cb.ToString(), tb.ToString())) return false;',
+            '    int qState = 0;',
+            '    if (SHQueryUserNotificationState(out qState) == 0 && (qState == 3 || qState == 4)) return true;',
+            '    RECT r; if (!GetWindowRect(fg, out r)) return false;',
+            '    IntPtr mon = MonitorFromWindow(fg, 2);',
+            '    if (mon == IntPtr.Zero) return false;',
+            '    MONITORINFO mi = new MONITORINFO(); mi.cbSize = Marshal.SizeOf(typeof(MONITORINFO));',
+            '    if (!GetMonitorInfo(mon, ref mi)) return false;',
+            '    bool covers = r.Left <= mi.rcMonitor.Left && r.Top <= mi.rcMonitor.Top && r.Right >= mi.rcMonitor.Right && r.Bottom >= mi.rcMonitor.Bottom;',
+            '    if (!covers) return false;',
+            '    int style = GetWindowLong(fg, -16);',
+            '    bool hasCaption = (style & 0x00C00000) == 0x00C00000;',
+            '    if (IsZoomed(fg) && hasCaption) return false;',
+            '    return true;',
+            '  }',
+            '  public static void Run(uint selfPid) {',
+            '    int last = -1;',
+            '    while (true) {',
+            '      try { if (Process.GetProcessById((int)selfPid).HasExited) break; } catch { break; }',
+            '      int cur = Check(selfPid) ? 1 : 0;',
+            '      if (cur != last) { Console.WriteLine(cur); Console.Out.Flush(); last = cur; }',
+            '      Thread.Sleep(500);',
+            '    }',
+            '  }',
+            '}',
+            '"@',
+            'Add-Type -TypeDefinition $code',
+            '[FsWatch]::Run([uint32]$selfPid)',
+        ].join('\n');
+        try {
+            const child = spawn('powershell.exe', [
+                '-NoProfile',
+                '-NonInteractive',
+                '-WindowStyle', 'Hidden',
+                '-Command', psScript,
+            ], {
+                stdio: ['ignore', 'pipe', 'ignore'],
+                windowsHide: true,
+            });
+            state.fullscreenProc = child;
+            let buf = '';
+            child.stdout.on('data', (chunk) => {
+                if (state.disposed || state.fullscreenProc !== child) return;
+                buf += String(chunk);
+                const lines = buf.split(/\r?\n/);
+                buf = lines.pop() || '';
+                for (const rawLine of lines) {
+                    const trimmed = rawLine.trim();
+                    if (trimmed !== '0' && trimmed !== '1') continue;
+                    const nextFullscreen = trimmed === '1';
+                    if (nextFullscreen === state.otherAppFullscreen) continue;
+                    state.otherAppFullscreen = nextFullscreen;
+                    syncFullPassthrough();
+                    if (nextFullscreen) {
+                        // 无边框全屏应用刚激活时可能会把自己提到 HWND_TOPMOST 顶层，这里按需补顶一次。
+                        reassertTopmost({ forceMoveTop: true, repaint: true });
+                        if (state.fullscreenTopmostTimer) clearTimeout(state.fullscreenTopmostTimer);
+                        state.fullscreenTopmostTimer = setTimeout(() => {
+                            state.fullscreenTopmostTimer = null;
+                            if (!state.disposed && state.otherAppFullscreen) {
+                                reassertTopmost({ forceMoveTop: true, repaint: false });
+                            }
+                        }, 350);
+                    }
+                }
+            });
+            child.on('exit', () => {
+                if (state.fullscreenProc === child) state.fullscreenProc = null;
+            });
+            child.on('error', (error) => {
+                if (state.fullscreenProc === child) state.fullscreenProc = null;
+                api.log.warn(LOG_PREFIX + ' 全屏监听子进程启动失败', error);
+            });
+        } catch (error) {
+            state.fullscreenProc = null;
+            api.log.warn(LOG_PREFIX + ' 无法启动全屏监听', error);
+        }
+    };
+
+    const isHostWindowFocused = () => {
+        for (const hostWindow of state.hostWindows) {
+            if (!hostWindow || hostWindow.isDestroyed()) continue;
+            try {
+                if (hostWindow.isVisible() && !hostWindow.isMinimized() && hostWindow.isFocused()) {
+                    return true;
+                }
+            } catch (error) {
+                // 忽略已失效窗口
+            }
+        }
+        return false;
+    };
+
+    const shouldAutoHideDesktop = () => Boolean(
+        state.config.desktop
+        && state.config.desktop.hideWhenFoliaFocused === true
+        && state.surface === SURFACE_DESKTOP
+        && isHostWindowFocused(),
+    );
+
+    const syncAutoHideDesktop = () => {
+        if (state.disposed || !state.widgetOpen || state.surface !== SURFACE_DESKTOP) return;
+        const widgetWindow = state.win;
+        if (!widgetWindow || widgetWindow.isDestroyed()) return;
+        if (shouldAutoHideDesktop()) {
+            if (widgetWindow.isVisible() || state.shownTimer) hideWidgetWindow();
+            return;
+        }
+        if (!widgetWindow.isVisible() && !state.shownTimer) {
+            const showSince = Date.now();
+            sendActionToClient({ action: 'request-sync' });
+            applyWindowSize();
+            try {
+                widgetWindow.webContents.send(IPC_SHOW, {
+                    since: showSince,
+                    visible: false,
+                });
+            } catch (error) {
+                api.log.warn(LOG_PREFIX + ' 自动恢复桌面歌词通知页面失败', error);
+            }
+            waitForShown();
         }
     };
 
@@ -4541,6 +5153,7 @@ module.exports = function activate(api) {
         // 1.8.2：焦点监听跟定时器一起登记、一起撤，避免重复挂监听。
         if (state.focusBound) {
             app.removeListener('browser-window-focus', onAppFocus);
+            app.removeListener('browser-window-blur', onAppBlur);
             state.focusBound = false;
         }
     };
@@ -4552,17 +5165,25 @@ module.exports = function activate(api) {
                 stopTopmostWatch();
                 return;
             }
+            syncAutoHideDesktop();
             reassertTopmost();
         }, TOPMOST_REFRESH_MS);
         if (!state.focusBound) {
             app.on('browser-window-focus', onAppFocus);
+            app.on('browser-window-blur', onAppBlur);
             state.focusBound = true;
         }
     };
 
-    /** 应用/窗口重新获得焦点时立刻补一次：alt-tab 回来、全屏应用退出后能马上回到最上层。 */
+    /** 应用/窗口重新获得焦点时立刻补一次：alt-tab 回来、全屏应用退出后能马上回到最上层，并同步前台自动隐藏。 */
     const onAppFocus = () => {
+        syncAutoHideDesktop();
         reassertTopmost();
+    };
+
+    /** 窗口失焦（切到其他应用或最小化）时立刻检查是否需要恢复桌面歌词。 */
+    const onAppBlur = () => {
+        syncAutoHideDesktop();
     };
 
     const startHoverWatch = (widgetWindow) => {
@@ -4595,8 +5216,6 @@ module.exports = function activate(api) {
                 lastIgnore = ignore;
                 // 页面自己设过的那笔账已经被这次设置覆盖掉了。
                 state.ignoreHint = null;
-                // 穿透状态切换会让窗口的命中区域重算，顺手要求重绘，避免合成面停在旧帧。
-                nudgeWidgetRepaint();
             } catch (error) {
                 lastIgnore = null;
             }
@@ -4609,35 +5228,41 @@ module.exports = function activate(api) {
             let hover = false;
             let overPin = false;
             try {
-                const point = screen.getCursorScreenPoint();
-                // 用内容区矩形算命中：页面报上来的按钮坐标是相对内容区的 CSS 像素，两者同源。
-                const bounds = widgetWindow.getContentBounds();
-                hover = widgetWindow.isVisible()
-                    && point.x >= bounds.x && point.x < bounds.x + bounds.width
-                    && point.y >= bounds.y && point.y < bounds.y + bounds.height;
-                // 部分点击穿透：固定状态整窗不吃鼠标，只有解锁按钮那块恢复可点。
-                // 1.8.4：页面没来得及上报按钮矩形（切形态后页面刚显示、或上报丢了）时，
-                // 以前会退化成「整窗可点」= 用户以为「穿透没用」。现在用一个保守兜底矩形
-                // （控制条正中、解锁键所在的那一块），保证固定态永远能穿透、也永远解得开锁。
-                const reported = state.pinRect;
-                const rect = reported || {
-                    x: Math.round(bounds.width / 2) - 48,
-                    y: 0,
-                    width: 96,
-                    height: 58,
-                };
-                if (hover) {
-                    const left = bounds.x + rect.x - PIN_HIT_PADDING;
-                    const top = bounds.y + rect.y - PIN_HIT_PADDING;
-                    overPin = point.x >= left && point.x < left + rect.width + PIN_HIT_PADDING * 2
-                        && point.y >= top && point.y < top + rect.height + PIN_HIT_PADDING * 2;
+                if (isFullPassthroughActive()) {
+                    // 完全鼠标穿透：整窗彻底忽略鼠标，不触发悬停、不露「取消锁定」按钮。
+                    setIgnore(true);
+                    failCount = 0;
+                } else {
+                    const point = screen.getCursorScreenPoint();
+                    // 用内容区矩形算命中：页面报上来的按钮坐标是相对内容区的 CSS 像素，两者同源。
+                    const bounds = widgetWindow.getContentBounds();
+                    hover = widgetWindow.isVisible()
+                        && point.x >= bounds.x && point.x < bounds.x + bounds.width
+                        && point.y >= bounds.y && point.y < bounds.y + bounds.height;
+                    // 部分点击穿透：固定状态整窗不吃鼠标，只有解锁按钮那块恢复可点。
+                    // 1.8.4：页面没来得及上报按钮矩形（切形态后页面刚显示、或上报丢了）时，
+                    // 以前会退化成「整窗可点」= 用户以为「穿透没用」。现在用一个保守兜底矩形
+                    // （控制条正中、解锁键所在的那一块），保证固定态永远能穿透、也永远解得开锁。
+                    const reported = state.pinRect;
+                    const rect = reported || {
+                        x: Math.round(bounds.width / 2) - 48,
+                        y: 0,
+                        width: 96,
+                        height: 58,
+                    };
+                    if (hover) {
+                        const left = bounds.x + rect.x - PIN_HIT_PADDING;
+                        const top = bounds.y + rect.y - PIN_HIT_PADDING;
+                        overPin = point.x >= left && point.x < left + rect.width + PIN_HIT_PADDING * 2
+                            && point.y >= top && point.y < top + rect.height + PIN_HIT_PADDING * 2;
+                    }
+                    // 1.5.2：窗口没上屏时（显示握手中）整窗忽略鼠标——它随时可能露出来，露出来也不能吃点击。
+                    // 页面已经自己设过穿透（ignore-hint）时这一帧跳过，不用多等一次轮询。
+                    const wantIgnore = !widgetWindow.isVisible() || (state.pinned && !overPin);
+                    const pageAlreadySet = !widgetWindow.isVisible() && state.ignoreHint === true;
+                    setIgnore(pageAlreadySet ? null : wantIgnore);
+                    failCount = 0;
                 }
-                // 1.5.2：窗口没上屏时（显示握手中）整窗忽略鼠标——它随时可能露出来，露出来也不能吃点击。
-                // 页面已经自己设过穿透（ignore-hint）时这一帧跳过，不用多等一次轮询。
-                const wantIgnore = !widgetWindow.isVisible() || (state.pinned && !overPin);
-                const pageAlreadySet = !widgetWindow.isVisible() && state.ignoreHint === true;
-                setIgnore(pageAlreadySet ? null : wantIgnore);
-                failCount = 0;
             } catch (error) {
                 // 单次异常（显示器热插拔、会话切换、销毁竞态）不能让窗口卡在「整窗穿透」里出不来：
                 // 先 fail-open 把窗口恢复成可点、并让页面把解锁按钮显出来，再继续轮询。
@@ -4806,7 +5431,10 @@ module.exports = function activate(api) {
             // showInactive：悬浮歌词不该把键盘焦点从主窗口/别的应用抢走。
             // 1.4.0：上次退出时是「关掉」状态就别显示，窗口建好先留着（播放条「词」按钮随时叫醒）。
             // 1.7.0：当前形态是悬浮窗歌词时也不上屏，由 applySurface / 启动逻辑负责摆窗口。
-            const shouldShow = !widgetWindow.isDestroyed() && state.widgetOpen && state.surface === SURFACE_DESKTOP;
+            const shouldShow = !widgetWindow.isDestroyed()
+                && state.widgetOpen
+                && state.surface === SURFACE_DESKTOP
+                && !shouldAutoHideDesktop();
             // 1.8.2：启动时就该上屏却不上屏，是「窗口消失」的高频原因，把判断依据记下来。
             api.log.info(LOG_PREFIX + ' 悬浮窗就绪', JSON.stringify({
                 shouldShow,
@@ -4839,6 +5467,7 @@ module.exports = function activate(api) {
             state.pinned = !!(state.persisted && state.persisted.pinned);
             state.pinRect = null;
             widgetWindow.webContents.send(IPC_PINNED, state.pinned);
+            widgetWindow.webContents.send(IPC_FULL_PASSTHROUGH, isFullPassthroughActive());
             // 恢复上次的排版选择（不存在或不合法时页面保持默认的 text）。
             // 老存档里的 full（三行排版）映射成 roman，不然升级后排版会静默退回「只原文」。
             const savedLayout = state.persisted
@@ -5064,6 +5693,12 @@ module.exports = function activate(api) {
         const popup = popupAlive();
         if (!popup || state.surface !== SURFACE_POPUP || !popup.isVisible() || !state.widgetOpen) {
             setPopupIgnore(false);
+            reportPopupPointer(false);
+            reportPopupHover(false);
+            return;
+        }
+        if (isFullPassthroughActive()) {
+            setPopupIgnore(true);
             reportPopupPointer(false);
             reportPopupHover(false);
             return;
@@ -5321,6 +5956,11 @@ module.exports = function activate(api) {
             if (state.lastPayload) popup.webContents.send(IPC_DATA, state.lastPayload);
             sendPopupPinned();
             sendPopupDesktop();
+            try {
+                popup.webContents.send(IPC_FULL_PASSTHROUGH, isFullPassthroughActive());
+            } catch (error) {
+                // 忽略
+            }
             try {
                 popup.webContents.send(IPC_POPUP_LAYOUT, state.popupLayout);
             } catch (error) {
@@ -5617,8 +6257,18 @@ module.exports = function activate(api) {
         if (state.hostWindows.has(hostWindow)) return;
         state.hostWindows.add(hostWindow);
         state.recreateAttempts = 0;
+        const onHostStateChange = () => {
+            if (!state.disposed) syncAutoHideDesktop();
+        };
+        hostWindow.on('minimize', onHostStateChange);
+        hostWindow.on('hide', onHostStateChange);
+        hostWindow.on('restore', onHostStateChange);
         hostWindow.once('closed', () => {
+            hostWindow.removeListener('minimize', onHostStateChange);
+            hostWindow.removeListener('hide', onHostStateChange);
+            hostWindow.removeListener('restore', onHostStateChange);
             state.hostWindows.delete(hostWindow);
+            onHostStateChange();
             scheduleHostEmptyCheck();
         });
     };
@@ -5813,12 +6463,9 @@ module.exports = function activate(api) {
         // 固定状态决定整窗是否忽略鼠标，改了要立刻重算一次，别等下一次轮询（最多 80ms）。
         state.pinned = value === true;
         if (state.hoverTick) state.hoverTick();
-        // 固定/解锁之后立刻补一帧重绘：老版本在真机上「点固定键窗口就消失」，
-        // 现象更像合成面没刷新而不是窗口被关掉（日志里没有任何隐藏/销毁记录）。
+        // 固定/解锁之后按需确保置顶（不再无条件强制 invalidate 闪帧）。
         const wasOnTop = state.win.isAlwaysOnTop();
         const wasVisible = state.win.isVisible();
-        nudgeWidgetRepaint();
-        // 1.8.2：顺手立刻重申一次置顶（原来是等每秒的周期 tick，最多要等 1 秒）。
         reassertTopmost();
         // 1.8.2：把现场记进日志。真机上「点固定键窗口消失」有两条互斥的可能——
         // ①合成面没刷新（窗口还在、还置顶，只是不画）②窗口被别的置顶窗口压住 / 被隐藏。
@@ -6078,6 +6725,8 @@ module.exports = function activate(api) {
         state.config = next;
         applyWindowSize();
         sendConfigToWindow();
+        syncAutoHideDesktop();
+        syncFullPassthrough();
         api.log.info(
             LOG_PREFIX + ' 配置已更新',
             JSON.stringify({ shared: next.shared, desktop: next.desktop }),
@@ -6174,6 +6823,7 @@ module.exports = function activate(api) {
         }
         // 1.5.1：停用时不留下「等握手」的计时器，否则 300ms 后会去 show 一个已销毁的窗口。
         cancelShownWait();
+        stopFullscreenWatch();
         // 1.8.2：停掉每秒「重申置顶 + 重绘」的定时器与焦点监听。
         // （1.7.14 这段清理被放错到了 showWidgetWindow 里，导致窗口每显示一次就永久失去置顶重申。）
         try {
@@ -6183,6 +6833,7 @@ module.exports = function activate(api) {
             }
             if (state.focusBound) {
                 app.removeListener('browser-window-focus', onAppFocus);
+                app.removeListener('browser-window-blur', onAppBlur);
                 state.focusBound = false;
             }
         } catch (error) {
@@ -6226,7 +6877,7 @@ module.exports = function activate(api) {
         if (state.surface === SURFACE_POPUP) {
             hideWidgetWindow();
             if (state.widgetOpen) showPopupWindow();
-        } else if (state.widgetOpen && state.win && !state.win.isDestroyed()) {
+        } else if (state.widgetOpen && !shouldAutoHideDesktop() && state.win && !state.win.isDestroyed()) {
             // ready-to-show 里已经 showInactive 过一次，这里只是兜底（页面加载失败的窗口不会触发 ready-to-show）。
             try {
                 state.win.showInactive();
@@ -6239,8 +6890,9 @@ module.exports = function activate(api) {
         // 1.7.0：形态与桌面（穿透）模式也各推一次，播放条按钮靠它们高亮。
         reportSurface(true);
         reportPopupDesktop(true);
-        // 1.7.14：每秒重申置顶 + 重绘；1.8.2 起焦点监听也由它一起登记（见 startTopmostWatch）。
+        // 智能按需置顶检查 + Windows 全屏应用监听（用于自动完全穿透与全屏按需补顶）。
         startTopmostWatch();
+        startFullscreenWatch();
         // 1.5.1：入口（重新）建起来就要配置。这条覆盖「主进程重载、client 没重跑」和
         // 「页面比 client 先加载完所以那次要早了」两种情况；client 侧做了合并，重复要不会抖动。
         requestConfigFromClient();

@@ -158,6 +158,7 @@ const EMPTY_LYRIC_DEBOUNCE_MS = 1500;
 // （src/components/remote/remoteLyricLine.ts：「here that is a gap, never a line to show」）。
 // 宿主没有把这个判定开放给模组（folium.d.ts 里没有），只能按这个哨兵值认。
 const INTERLUDE_FULL_TEXT = '......';
+let showInterlude = true;
 const LOOP_MODES = ['off', 'all', 'one'];
 
 // 轮询周期：驱动「句内换行」这类没有事件的状态变化。100ms 足够让换句看起来是即时的，
@@ -341,7 +342,7 @@ const findLastRealLineIndex = (lines, time) => {
  */
 const resolveLineIndex = (lines, time) => {
     const active = findApproximateLineIndex(lines, time);
-    if (active >= 0 && !isInterludeLine(lines[active])) return active;
+    if (active >= 0 && (showInterlude || !isInterludeLine(lines[active]))) return active;
     return findLastRealLineIndex(lines, time);
 };
 
@@ -353,8 +354,8 @@ const resolveLineIndex = (lines, time) => {
  */
 const readContext = (lines, lineIndex) => {
     const safeLines = Array.isArray(lines) ? lines : [];
-    const textOf = (line) => {
-        if (!line || isInterludeLine(line)) return null;
+    const textOf = (line, allowInterlude = false) => {
+        if (!line || (!allowInterlude && isInterludeLine(line))) return null;
         const text = typeof line.fullText === 'string' ? line.fullText : '';
         return text === '' ? null : {
             text,
@@ -363,14 +364,14 @@ const readContext = (lines, lineIndex) => {
         };
     };
     // 1.7.8：滚动歌词要高窗口一屏放十几句，所以额外带一个以当前句为中心的窗口（±20 句）。
-    // index 用真实行号，页面靠它判断哪一行是「当前句」；插曲行与空行在这里就被滤掉。
+    // index 用真实行号，页面靠它判断哪一行是「当前句」；非当前插曲行与空行在这里滤掉。
     const CONTEXT_RADIUS = 20;
     const anchor = lineIndex >= 0 ? lineIndex : 0;
     const windowFrom = Math.max(0, anchor - CONTEXT_RADIUS);
     const windowTo = Math.min(safeLines.length - 1, anchor + CONTEXT_RADIUS);
     const windowLines = [];
     for (let i = windowFrom; i <= windowTo; i += 1) {
-        const entry = textOf(safeLines[i]);
+        const entry = textOf(safeLines[i], showInterlude && i === lineIndex);
         if (entry) windowLines.push({ index: i, ...entry });
     }
     const withWindow = (value) => ({ ...value, lines: windowLines });
@@ -411,17 +412,48 @@ const readContext = (lines, lineIndex) => {
  * 1.8.1 逐字歌词：把宿主的 words 收窄成页面要的最小形状。
  * 宿主保证 `FoliumLine.words` 一定存在（mods/folium.d.ts:136：没有词级时间的行就是「整行一个词」），
  * 所以这里不做 null 特判 —— 词数 < 2 时由页面自行退回整行渲染。
- * 只带 text 与 startTime：染色只看「到没到这个词的起点」。
+ * 带上 text、startTime 与 endTime（若有音节 syllables 则展开），供平滑渐变扫过效果按词时长插值。
  */
-const projectWords = (words) => {
+const projectWords = (words, lineEndTime) => {
     if (!Array.isArray(words) || words.length === 0) return null;
     const out = [];
     for (const word of words) {
         if (!word || typeof word.text !== 'string') continue;
-        const start = Number(word.startTime);
-        out.push({ text: word.text, startTime: Number.isFinite(start) ? start : 0 });
+        if (Array.isArray(word.syllables) && word.syllables.length > 0) {
+            for (const syl of word.syllables) {
+                if (!syl || typeof syl.text !== 'string') continue;
+                const space = syl.endsWithSpace && !/\s$/u.test(syl.text) ? ' ' : '';
+                const start = Number(syl.startTime);
+                const end = Number(syl.endTime);
+                out.push({
+                    text: syl.text + space,
+                    startTime: Number.isFinite(start) ? start : 0,
+                    endTime: Number.isFinite(end) ? end : null,
+                });
+            }
+            if (/\s$/u.test(word.text) && out.length > 0 && !/\s$/u.test(out[out.length - 1].text)) {
+                out[out.length - 1].text += ' ';
+            }
+        } else {
+            const start = Number(word.startTime);
+            const end = Number(word.endTime);
+            out.push({
+                text: word.text,
+                startTime: Number.isFinite(start) ? start : 0,
+                endTime: Number.isFinite(end) ? end : null,
+            });
+        }
     }
-    return out.length ? out : null;
+    if (!out.length) return null;
+    const fallbackLineEnd = Number.isFinite(Number(lineEndTime)) ? Number(lineEndTime) : null;
+    for (let i = 0; i < out.length; i += 1) {
+        const cur = out[i];
+        if (cur.endTime === null || cur.endTime <= cur.startTime) {
+            const nextStart = i + 1 < out.length ? out[i + 1].startTime : fallbackLineEnd;
+            cur.endTime = nextStart !== null && nextStart > cur.startTime ? nextStart : cur.startTime + 0.25;
+        }
+    }
+    return out;
 };
 
 const readLine = (folium, lines, index, time) => {
@@ -448,25 +480,231 @@ const readLine = (folium, lines, index, time) => {
         startTime: line.startTime,
         endTime: line.endTime,
         // 1.8.1：逐字歌词用。context 里的行不带（±20 句都带会把 payload 撑大几十倍）。
-        words: projectWords(line.words),
+        words: projectWords(line.words, line.endTime),
     };
 };
 
+const quoteFontFamily = (name) => {
+    const trimmed = String(name || '').trim();
+    if (!trimmed) return '';
+    if (/^['"].*['"]$/.test(trimmed) || trimmed.includes(',')) return trimmed;
+    return "'" + trimmed.replace(/\\/g, '\\\\').replace(/'/g, "\\'") + "'";
+};
+
 /**
- * 主题色与字体；fontStack 由宿主解析好，主进程可以直接写进 CSS 的 font-family。
- * theme 为 null（还没收到 theme.changed）时返回 null，由主进程用默认样式兜底。
+ * 读取 Folia 在 localStorage 中保存的歌词/界面自定义字体（如 {"source":"system","family":"Xiaolai"}）。
+ * 优先匹配含 lyric + font 的键，其次匹配其他含 font 且带 family 字段的 JSON 配置。
+ */
+const readFoliaCustomFont = () => {
+    if (typeof localStorage === 'undefined') return '';
+    try {
+        let fallbackFamily = '';
+        for (let i = 0; i < localStorage.length; i += 1) {
+            const key = localStorage.key(i);
+            if (!key || !/font/i.test(key)) continue;
+            const raw = localStorage.getItem(key);
+            if (!raw || raw[0] !== '{') continue;
+            try {
+                const parsed = JSON.parse(raw);
+                const family = parsed && typeof parsed.family === 'string' ? parsed.family.trim() : '';
+                if (!family) continue;
+                if (/lyric/i.test(key)) return quoteFontFamily(family);
+                if (!fallbackFamily) fallbackFamily = quoteFontFamily(family);
+            } catch (error) {
+                // 忽略非 JSON 值
+            }
+        }
+        return fallbackFamily;
+    } catch (error) {
+        return '';
+    }
+};
+
+const DOM_FONT_CACHE_MS = 1000;
+let cachedDomFontStack = '';
+let cachedDomFontAt = 0;
+
+const invalidateDomFontCache = () => {
+    cachedDomFontAt = 0;
+};
+
+/**
+ * 直接从 Folia 主渲染进程读取当前实际生效的字体栈（带 1s 节流缓存，避免 100ms 轮询重复遍历存储与样式）：
+ * 1. 先查 localStorage 中 Folia 歌词自定义字体（如小赖字体 Xiaolai）；
+ * 2. 再查 :root 字体 CSS 变量（排除 color/size/weight 等非字体族变量）；
+ * 3. 最后回退读 body / #root / :root 的计算 font-family。
+ */
+const readDomFontStack = () => {
+    const now = Date.now();
+    if (cachedDomFontAt > 0 && now - cachedDomFontAt < DOM_FONT_CACHE_MS) {
+        return cachedDomFontStack;
+    }
+    const customFont = readFoliaCustomFont();
+    let domFont = '';
+    if (typeof document !== 'undefined' && typeof getComputedStyle === 'function') {
+        const root = document.documentElement;
+        const body = document.body;
+        if (root && root.style && root.style.length > 0) {
+            for (let i = 0; i < root.style.length; i += 1) {
+                const prop = root.style[i];
+                if (prop && prop.startsWith('--') && /font/i.test(prop) && !/size|weight|style|feature|stretch|variant|color|height|spacing/i.test(prop)) {
+                    const val = (root.style.getPropertyValue(prop) || '').trim();
+                    if (val && !val.startsWith('#') && !/^\d/.test(val)) {
+                        domFont = val;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!domFont && root) {
+            const rootStyle = getComputedStyle(root);
+            for (const prop of [
+                '--lyric-font-family',
+                '--lyrics-font-family',
+                '--font-lyric',
+                '--theme-font-family',
+                '--app-font-family',
+                '--custom-font-family',
+                '--font-family',
+            ]) {
+                const val = (rootStyle.getPropertyValue(prop) || '').trim();
+                if (val && !val.startsWith('#') && !/^\d/.test(val)) {
+                    domFont = val;
+                    break;
+                }
+            }
+        }
+        if (!domFont) {
+            for (const el of [body, document.getElementById('root'), root]) {
+                if (!el) continue;
+                const ff = (getComputedStyle(el).fontFamily || '').trim();
+                if (ff) {
+                    domFont = ff;
+                    break;
+                }
+            }
+        }
+    }
+    const result = customFont && domFont && !domFont.toLowerCase().includes(customFont.replace(/^['"]|['"]$/g, '').toLowerCase())
+        ? customFont + ', ' + domFont
+        : (customFont || domFont);
+    cachedDomFontStack = result;
+    cachedDomFontAt = now;
+    return result;
+};
+
+const normalizeHexColor = (value) => {
+    if (typeof value !== 'string') return '';
+    const trimmed = value.trim();
+    if (/^#[0-9a-f]{6}$/i.test(trimmed)) return trimmed.toLowerCase();
+    if (/^#[0-9a-f]{3}$/i.test(trimmed)) {
+        return ('#' + trimmed[1] + trimmed[1] + trimmed[2] + trimmed[2] + trimmed[3] + trimmed[3]).toLowerCase();
+    }
+    const rgb = trimmed.match(/^rgba?\(\s*(\d{1,3})\s*[,\s]\s*(\d{1,3})\s*[,\s]\s*(\d{1,3})/i);
+    if (rgb) {
+        const toHex = (n) => Math.max(0, Math.min(255, Number(n))).toString(16).padStart(2, '0');
+        return '#' + toHex(rgb[1]) + toHex(rgb[2]) + toHex(rgb[3]);
+    }
+    return '';
+};
+
+const normalizeWordColors = (list) => {
+    if (!Array.isArray(list) || list.length === 0) return [];
+    const out = [];
+    for (const item of list) {
+        if (!item || typeof item !== 'object') continue;
+        const word = typeof item.word === 'string' ? item.word.trim() : '';
+        const color = normalizeHexColor(item.color);
+        if (word && color) out.push({ word, color });
+    }
+    return out;
+};
+
+/**
+ * 冷启动尚未收到 theme.changed 时，从 localStorage（custom_dual_theme）与 :root CSS 变量
+ * 读取当前主题的 primaryColor / accentColor / secondaryColor / backgroundColor / wordColors。
+ */
+const readFallbackThemeColors = () => {
+    const out = { primaryColor: '', accentColor: '', secondaryColor: '', backgroundColor: '', wordColors: [], isDaylight: false };
+    if (typeof localStorage !== 'undefined') {
+        try {
+            const rawDual = localStorage.getItem('custom_dual_theme');
+            if (rawDual && rawDual[0] === '{') {
+                const dual = JSON.parse(rawDual);
+                const isLight = typeof document !== 'undefined'
+                    && (document.documentElement.classList.contains('light')
+                        || document.documentElement.dataset.theme === 'light');
+                const branch = (isLight ? dual.light : dual.dark) || dual.dark || dual.light;
+                if (branch && typeof branch === 'object') {
+                    out.primaryColor = normalizeHexColor(branch.primaryColor);
+                    out.accentColor = normalizeHexColor(branch.accentColor);
+                    out.secondaryColor = normalizeHexColor(branch.secondaryColor);
+                    out.backgroundColor = normalizeHexColor(branch.backgroundColor);
+                    out.wordColors = normalizeWordColors(branch.wordColors);
+                    out.isDaylight = Boolean(isLight);
+                }
+            }
+        } catch (error) {
+            // 忽略存储读取异常
+        }
+    }
+    if (typeof document !== 'undefined' && typeof getComputedStyle === 'function') {
+        const root = document.documentElement;
+        if (root) {
+            const rs = getComputedStyle(root);
+            const pick = (props) => {
+                for (const p of props) {
+                    const hex = normalizeHexColor(rs.getPropertyValue(p));
+                    if (hex) return hex;
+                }
+                return '';
+            };
+            if (!out.accentColor) out.accentColor = pick(['--theme-accent', '--accent-color', '--color-accent', '--accent', '--primary-accent']);
+            if (!out.primaryColor) out.primaryColor = pick(['--theme-primary', '--primary-color', '--color-primary', '--text-primary']);
+            if (!out.secondaryColor) out.secondaryColor = pick(['--theme-secondary', '--secondary-color', '--color-secondary', '--text-secondary']);
+            if (!out.backgroundColor) out.backgroundColor = pick(['--theme-background', '--background-color', '--bg-primary']);
+        }
+    }
+    return out;
+};
+
+/**
+ * 主题色与字体；优先合并 Folia 实际渲染字体栈与宿主 resolveFontStack，
+ * 并透传主题的 wordColors（情绪词配色表）。已有缓存主题时跳过 DOM/存储兜底扫描。
  */
 const readTheme = (folium, theme) => {
-    if (!theme) return null;
+    const domStack = readDomFontStack();
+    const resolvedStack = theme && folium.theme && typeof folium.theme.resolveFontStack === 'function'
+        ? String(folium.theme.resolveFontStack(theme) || '').trim()
+        : '';
+    const fontStack = domStack
+        ? (resolvedStack && !domStack.includes(resolvedStack) ? domStack + ', ' + resolvedStack : domStack)
+        : resolvedStack;
+    const rawPrimary = normalizeHexColor(theme && theme.primaryColor);
+    const rawAccent = normalizeHexColor(theme && theme.accentColor);
+    const rawSecondary = normalizeHexColor(theme && theme.secondaryColor);
+    const rawBackground = normalizeHexColor(theme && theme.backgroundColor);
+    const themeWordColors = normalizeWordColors(theme && theme.wordColors);
+    const needFallback = !theme || (!rawPrimary && !rawAccent);
+    const fallback = needFallback
+        ? readFallbackThemeColors()
+        : { primaryColor: '', accentColor: '', secondaryColor: '', backgroundColor: '', wordColors: [], isDaylight: false };
+    const primaryColor = rawPrimary || fallback.primaryColor;
+    const accentColor = rawAccent || fallback.accentColor;
+    const secondaryColor = rawSecondary || fallback.secondaryColor;
+    const backgroundColor = rawBackground || fallback.backgroundColor;
+    const wordColors = themeWordColors.length > 0 ? themeWordColors : fallback.wordColors;
+    if (!theme && !fontStack && !primaryColor && !accentColor && wordColors.length === 0) return null;
     return {
-        name: theme.name,
-        isDaylight: theme.isDaylight,
-        backgroundColor: theme.backgroundColor,
-        primaryColor: theme.primaryColor,
-        accentColor: theme.accentColor,
-        secondaryColor: theme.secondaryColor,
-        fontStyle: theme.fontStyle,
-        fontStack: folium.theme.resolveFontStack(theme),
+        name: theme ? theme.name : undefined,
+        isDaylight: theme ? Boolean(theme.isDaylight) : fallback.isDaylight,
+        backgroundColor: backgroundColor || undefined,
+        primaryColor: primaryColor || undefined,
+        accentColor: accentColor || undefined,
+        secondaryColor: secondaryColor || undefined,
+        wordColors: wordColors.length > 0 ? wordColors : undefined,
+        fontStyle: theme ? theme.fontStyle : undefined,
+        fontStack,
     };
 };
 
@@ -699,9 +937,41 @@ const handleAction = (folium, message) => {
  * 同步引擎：activate 级创建一次，靠 folium.every 轮询 + 宿主事件驱动。
  * 没有任何 mount 上下文，行号全部由播放位置与歌词 startTime / endTime 自行比对。
  */
+const LAST_THEME_STORAGE_KEY = 'lyric-float:last-theme';
+
+const saveCachedTheme = (theme) => {
+    if (!theme || typeof theme !== 'object' || typeof localStorage === 'undefined') return;
+    try {
+        localStorage.setItem(LAST_THEME_STORAGE_KEY, JSON.stringify({
+            name: theme.name,
+            isDaylight: Boolean(theme.isDaylight),
+            backgroundColor: theme.backgroundColor,
+            primaryColor: theme.primaryColor,
+            accentColor: theme.accentColor,
+            secondaryColor: theme.secondaryColor,
+            fontStyle: theme.fontStyle,
+            wordColors: Array.isArray(theme.wordColors) ? theme.wordColors : undefined,
+        }));
+    } catch (error) {
+        // 忽略存储写入异常
+    }
+};
+
+const loadCachedTheme = () => {
+    if (typeof localStorage === 'undefined') return null;
+    try {
+        const raw = localStorage.getItem(LAST_THEME_STORAGE_KEY);
+        if (!raw || raw[0] !== '{') return null;
+        const parsed = JSON.parse(raw);
+        return parsed && typeof parsed === 'object' ? parsed : null;
+    } catch (error) {
+        return null;
+    }
+};
+
 const createSyncEngine = (folium) => {
     const session = createPlaySession();
-    let cachedTheme = null; // 宿主没有全局主题接口：最近一次从 theme.changed 拿到的主题
+    let cachedTheme = loadCachedTheme(); // 冷启动/停用重开时先恢复上次生效的完整主题（含 AI 主题与 wordColors）
     let lastSentKey = '';
     let reportedFailure = false;
     // 宿主播放服务由主窗口 App 挂载后才注册（src/mods/runtime/hostActions.ts），激活时往往还没有；
@@ -916,7 +1186,11 @@ const createSyncEngine = (folium) => {
             folium.events.on('lyrics.loaded', () => syncData()),
             folium.events.on('theme.changed', (event) => {
                 const theme = event && event.theme;
-                if (theme) cachedTheme = theme;
+                invalidateDomFontCache();
+                if (theme) {
+                    cachedTheme = theme;
+                    saveCachedTheme(theme);
+                }
                 syncData();
             }),
         ];
@@ -1231,6 +1505,39 @@ const buildSettingsSection = () => ({
             defaultValue: '#eaf6ff',
         },
         {
+            key: 'followThemeColor',
+            type: 'boolean',
+            label: L('歌词颜色跟随主题', 'Follow theme color'),
+            description: L(
+                '开启后桌面歌词、悬浮窗歌词及已唱高亮色自动跟随当前 Folia 主题配色；关闭则使用自定义颜色。',
+                'Automatically follows the active Folia theme colors for lyric text and sung highlights; turn off to use custom colors.',
+            ),
+            group: L('通用', 'Shared'),
+            defaultValue: true,
+        },
+        {
+            key: 'emotionColoring',
+            type: 'boolean',
+            label: L('情绪词配色过渡', 'Emotion word color transitions'),
+            description: L(
+                '开启后使用当前 Folia 主题自带的情绪词配色（wordColors）高亮对应词语，与播放器主舞台保持一致。',
+                'Highlights matching lyric words using the active Folia theme wordColors palette, matching the main player stage.',
+            ),
+            group: L('通用', 'Shared'),
+            defaultValue: true,
+        },
+        {
+            key: 'emotionCharMatch',
+            type: 'boolean',
+            label: L('逐字包含匹配情绪词', 'Per-character emotion word matching'),
+            description: L(
+                '开启后除整词匹配外，当主题 wordColors 中任意词包含当前中日韩单字时也会高亮该字（对应 Classic / Partita / Cadenza 风格）；关闭则仅做整词精确匹配（对应 Monet / Lattice / Pendolo 等舞台）。',
+                'Also highlights a CJK character whenever any theme wordColors entry contains it (Classic/Partita/Cadenza style); turn off for exact whole-word matching only (Monet/Lattice/Pendolo style).',
+            ),
+            group: L('通用', 'Shared'),
+            defaultValue: true,
+        },
+        {
             key: 'karaoke',
             type: 'boolean',
             label: L('逐字染色', 'Word-by-word coloring'),
@@ -1240,6 +1547,28 @@ const buildSettingsSection = () => ({
             ),
             group: L('通用', 'Shared'),
             defaultValue: false,
+        },
+        {
+            key: 'karaokeSmooth',
+            type: 'boolean',
+            label: L('逐字平滑过渡', 'Smooth word transition'),
+            description: L(
+                '开启后每个字按演唱时长从左到右柔和渐变扫过；关闭则恢复为一个字一个字直接切换。',
+                'Sweeps each word smoothly from left to right over its duration instead of snapping word by word.',
+            ),
+            group: L('通用', 'Shared'),
+            defaultValue: true,
+        },
+        {
+            key: 'showInterlude',
+            type: 'boolean',
+            label: L('显示间奏省略号', 'Show interlude ellipsis'),
+            description: L(
+                '开启后在前奏和较长间奏等待阶段显示省略号（......）；关闭则在间奏期间继续停留在上一句歌词。',
+                'Shows the waiting ellipsis (......) during intros and interludes; turn off to hold the previous lyric line instead.',
+            ),
+            group: L('通用', 'Shared'),
+            defaultValue: true,
         },
         {
             key: 'sungColor',
@@ -1359,6 +1688,28 @@ const buildSettingsSection = () => ({
             group: L('通用', 'Shared'),
             defaultValue: false,
         },
+        {
+            key: 'fullClickThrough',
+            type: 'boolean',
+            label: L('完全鼠标穿透', 'Full mouse click-through'),
+            description: L(
+                '开启后桌面歌词与悬浮窗歌词均完全穿透鼠标，且悬停时不显示「取消锁定 / 退出穿透」按钮；可在设置或命令面板中关闭。',
+                'Makes both desktop and popup lyrics fully click-through and hides the unlock/exit button on hover; turn off in settings or the command palette.',
+            ),
+            group: L('通用', 'Shared'),
+            defaultValue: false,
+        },
+        {
+            key: 'autoFullClickThroughOnFullscreen',
+            type: 'boolean',
+            label: L('全屏应用时自动完全穿透', 'Auto full click-through in fullscreen apps'),
+            description: L(
+                '检测到其他应用（游戏、浏览器/视频全屏等，排除 Folia 自身）处于全屏状态时，自动开启完全鼠标穿透；退出全屏后自动恢复。',
+                'Automatically enables full mouse click-through while another app (game, browser/video fullscreen, excluding Folia itself) is fullscreen, and restores when it exits.',
+            ),
+            group: L('通用', 'Shared'),
+            defaultValue: false,
+        },
         // 1.8.4：1.7.14 的「全屏窗口下保持置顶」开关已取消 —— 桌面歌词 / 悬浮窗现在恒定置顶，
         // 每秒重申一次（见 main.cjs 的 reassertTopmost）。留着开关只会让人以为关掉还能退出置顶层。
         {
@@ -1371,6 +1722,17 @@ const buildSettingsSection = () => ({
             ),
             group: L('桌面歌词', 'Desktop lyric'),
             defaultValue: true,
+        },
+        {
+            key: 'hideWhenFoliaFocused',
+            type: 'boolean',
+            label: L('Folia 在前台时自动隐藏', 'Auto-hide when Folia is focused'),
+            description: L(
+                '桌面歌词专用：Folia 主窗口处于前台焦点时自动隐藏桌面歌词，切到其他应用或最小化后自动恢复显示。',
+                'Desktop lyric only: automatically hides the desktop lyric while Folia is in the foreground, and restores it when you switch away or minimize Folia.',
+            ),
+            group: L('桌面歌词', 'Desktop lyric'),
+            defaultValue: false,
         },
     ],
 });
@@ -1407,13 +1769,21 @@ const readConfigFromHandle = (handle) => {
             border: values.border !== false,
             pausedDim: values.pausedDim === true,
             backdrop: values.backdrop === true,
-            // 1.8.1 逐字染色：默认关，只有明确 true 才开。
+            fullClickThrough: values.fullClickThrough === true,
+            autoFullClickThroughOnFullscreen: values.autoFullClickThroughOnFullscreen === true,
+            // 1.8.1 逐字染色：默认关，只有明确 true 才开；平滑过渡与主题色/情绪词默认开，只有明确 false 才关。
+            followThemeColor: values.followThemeColor !== false,
+            emotionColoring: values.emotionColoring !== false,
+            emotionCharMatch: values.emotionCharMatch !== false,
             karaoke: values.karaoke === true,
+            karaokeSmooth: values.karaokeSmooth !== false,
+            showInterlude: values.showInterlude !== false,
             sungColor: typeof values.sungColor === 'string' ? values.sungColor : '#7dd3fc',
             unsungOpacity: toNumber(values.unsungOpacity, 0.55),
         },
         desktop: {
             marquee: values.marquee === true,
+            hideWhenFoliaFocused: values.hideWhenFoliaFocused === true,
         },
         window: {},
     };
@@ -1423,7 +1793,7 @@ const readConfigFromHandle = (handle) => {
  * 注册设置表单，并在每次改动后把配置推给主进程。
  * 返回值里的 push 也用于激活时的首帧下发（此时宿主可能还没恢复完设置值）。
  */
-const registerSettingsSection = (folium) => {
+const registerSettingsSection = (folium, onLocalChange) => {
     const registry = folium.registries && folium.registries.settingsSections;
     if (!registry || typeof registry.register !== 'function') {
         debugLog('[lyric-float] 当前 Folium 没有 settingsSections 注册表，跳过设置表单');
@@ -1436,6 +1806,10 @@ const registerSettingsSection = (folium) => {
     const pushNow = () => {
         const config = readConfigFromHandle(handle);
         if (!config) return;
+        const nextInterlude = config.shared.showInterlude !== false;
+        const interludeChanged = nextInterlude !== showInterlude;
+        showInterlude = nextInterlude;
+        if (interludeChanged && typeof onLocalChange === 'function') onLocalChange();
         if (!folium.rpc || typeof folium.rpc.call !== 'function') return;
         try {
             // 主进程会做一次 normalizeConfig，坏值在那里回落默认，这里不重复校验。
@@ -1590,6 +1964,26 @@ const registerWidgetCommands = (folium, settings) => {
         run: () => callMain(RPC_TOGGLE_DESKTOP_MODE),
     });
     add({
+        id: 'lyric-float-full-passthrough',
+        label: L('歌词窗口：切换完全鼠标穿透', 'Lyric window: toggle full click-through'),
+        description: L(
+            '完全穿透鼠标且隐藏「取消锁定 / 退出穿透」按钮；再执行一次关闭。',
+            'Full mouse click-through with unlock/exit buttons hidden; run again to turn off.',
+        ),
+        keywords: ['歌词', '穿透', '完全穿透', '鼠标穿透', 'passthrough', 'click-through'],
+        run: () => {
+            if (!settings || !settings.handle || !settings.handle.settings) return undefined;
+            const current = readConfigFromHandle(settings.handle);
+            const next = !(current && current.shared && current.shared.fullClickThrough === true);
+            try {
+                return settings.handle.settings.set({ fullClickThrough: next });
+            } catch (error) {
+                folium.log.warn('[lyric-float] 切换完全鼠标穿透失败', error);
+                return Promise.reject(error);
+            }
+        },
+    });
+    add({
         id: 'lyric-float-font-up',
         label: L('桌面歌词：字号 +1', 'Floating lyrics: font size +1'),
         keywords: ['歌词', '字号', '字体大小'],
@@ -1729,7 +2123,7 @@ export default function activate(folium) {
 
     // 1.5.0：设置表单。注册成功时 activate 里立刻会把当前配置推一份给 main，
     // 所以窗口在创建后不久就能拿到真实字号 / 外观，而不是等用户去动设置。
-    const settings = registerSettingsSection(folium);
+    const settings = registerSettingsSection(folium, () => engine.syncData(true));
     if (settings) {
         disposers.push(() => settings.dispose());
         // 1.5.1：主进程「重载模组」不会重跑 client（clientUrl 没变），配置真源又在这里，
