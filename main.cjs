@@ -71,6 +71,7 @@
 'use strict';
 
 const { app, BrowserWindow, ipcMain, screen, shell } = require('electron');
+const { spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
@@ -353,6 +354,8 @@ const ACTION_REQUEST_CONFIG = 'request-config';
 const RPC_TOGGLE_PIN = 'toggle-pin';
 // 主进程 → 页面：把配置下发进窗口页面（字号、字体、外观）。
 const IPC_CONFIG = 'lyric-float:config';
+// 主进程 → 页面：完全鼠标穿透态（隐藏取消锁定 / 退出穿透按钮且整窗不响应悬停）。
+const IPC_FULL_PASSTHROUGH = 'lyric-float:full-passthrough';
 
 const SURFACE_MODES = ['auto', 'dark', 'light', 'transparent'];
 const FONT_MODES = ['system', 'theme'];
@@ -389,6 +392,8 @@ const DEFAULT_CONFIG = {
         border: true,
         pausedDim: false,
         backdrop: false,
+        fullClickThrough: false,
+        autoFullClickThroughOnFullscreen: false,
         // 1.7.14：每秒重申置顶 + 重绘一帧，避免被无边框全屏窗口盖住 / 露出来是旧帧。
         keepOnTop: true,
         // 1.8.1 逐字染色：默认关（1.5.0 那次默认开启的直接后果是「没词级时间的歌看起来像坏了」）。
@@ -456,6 +461,8 @@ const normalizeConfig = (raw) => {
     config.shared.border = sharedSource.border !== false;
     config.shared.pausedDim = sharedSource.pausedDim === true;
     config.shared.backdrop = sharedSource.backdrop === true;
+    config.shared.fullClickThrough = sharedSource.fullClickThrough === true;
+    config.shared.autoFullClickThroughOnFullscreen = sharedSource.autoFullClickThroughOnFullscreen === true;
     // 1.8.4：置顶改成恒定行为（每秒重申一次），不再提供开关；老存档里的 false 也不再生效。
     config.shared.keepOnTop = true;
     // 1.8.1 逐字染色：开关默认关；平滑过渡与主题色/情绪词默认开；已唱色只认 #rrggbb；未唱透明度夹在 0.2–1。
@@ -918,6 +925,22 @@ const WIDGET_HTML = `<!DOCTYPE html>
     /* 固定模式下整窗不可拖动；未固定时 body 是 drag 区，按钮/滑块单独 no-drag。 */
     body.pinned {
         -webkit-app-region: no-drag;
+    }
+    /* 完全鼠标穿透：整窗不拖动、不铺悬停底色、彻底隐藏控制条与「取消锁定」按钮。 */
+    body.full-passthrough {
+        -webkit-app-region: no-drag;
+    }
+    body.full-passthrough .widget {
+        background: transparent !important;
+        border-color: transparent !important;
+    }
+    body.full-passthrough .controls,
+    body.full-passthrough #pin,
+    body.full-passthrough #close,
+    body.full-passthrough #surface {
+        opacity: 0 !important;
+        visibility: hidden !important;
+        pointer-events: none !important;
     }
     /*
      * 歌词区仍然垂直居中，但整块往下压了一点（上内边距 33px）：用户要求「离顶部按钮再远一点、
@@ -2420,11 +2443,18 @@ applyPinState();
 // 主进程每 80ms 用光标位置算一次「在不在窗口上」，从这里推过来（拖拽区收不到鼠标事件）；
 // 页面自己的 mouseenter/mouseleave 只在窗口不是拖拽区时才有效，保留作为即时补充。
 let hovered = false;
+let fullPassthrough = false;
 const setHovered = (next) => {
-    if (hovered === next) return;
-    hovered = next;
-    document.body.classList.toggle('hover', next);
+    const effective = fullPassthrough ? false : next;
+    if (hovered === effective) return;
+    hovered = effective;
+    document.body.classList.toggle('hover', effective);
 };
+ipcRenderer.on('${IPC_FULL_PASSTHROUGH}', (event, value) => {
+    fullPassthrough = value === true;
+    document.body.classList.toggle('full-passthrough', fullPassthrough);
+    if (fullPassthrough) setHovered(false);
+});
 ipcRenderer.on('${IPC_HOVER}', (event, value) => setHovered(value === true));
 window.addEventListener('mouseenter', () => setHovered(true));
 window.addEventListener('mouseleave', () => setHovered(false));
@@ -2919,6 +2949,15 @@ body[data-karaoke-smooth="false"] .word.is-sung::after {
 }
 body[data-desktop="true"] #desktop-exit { display: grid; }
 body[data-desktop="true"][data-pointer="true"] #desktop-exit { opacity: 1; }
+body[data-full-passthrough="true"] { -webkit-app-region: no-drag; }
+body[data-full-passthrough="true"] .shell { background: transparent !important; border-color: transparent !important; }
+body[data-full-passthrough="true"] .topbar,
+body[data-full-passthrough="true"] .rail,
+body[data-full-passthrough="true"] #desktop-exit {
+    opacity: 0 !important;
+    visibility: hidden !important;
+    pointer-events: none !important;
+}
 </style>
 </head>
 <body>
@@ -2976,6 +3015,7 @@ const IPC_POPUP_PINNED = '${IPC_POPUP_PINNED}';
 const IPC_POPUP_DESKTOP = '${IPC_POPUP_DESKTOP}';
 const IPC_POPUP_POINTER = '${IPC_POPUP_POINTER}';
 const IPC_POPUP_HOVER = '${IPC_POPUP_HOVER}';
+const IPC_FULL_PASSTHROUGH = '${IPC_FULL_PASSTHROUGH}';
 const IPC_POPUP_LAYOUT = '${IPC_POPUP_LAYOUT}';
 const IPC_POPUP_TOAST = '${IPC_POPUP_TOAST}';
 const IPC_POPUP_PLAYLIST = '${IPC_POPUP_PLAYLIST}';
@@ -3877,7 +3917,16 @@ ipcRenderer.on(IPC_POPUP_POINTER, (event, on) => {
     document.body.dataset.pointer = on === true ? 'true' : 'false';
 });
 ipcRenderer.on(IPC_POPUP_HOVER, (event, on) => {
-    document.body.classList.toggle('hover', on === true);
+    const blocked = document.body.dataset.fullPassthrough === 'true';
+    document.body.classList.toggle('hover', !blocked && on === true);
+});
+ipcRenderer.on(IPC_FULL_PASSTHROUGH, (event, on) => {
+    const active = on === true;
+    document.body.dataset.fullPassthrough = active ? 'true' : 'false';
+    if (active) {
+        document.body.classList.remove('hover');
+        document.body.dataset.pointer = 'false';
+    }
 });
 
 /**
@@ -4004,6 +4053,11 @@ module.exports = function activate(api) {
         topmostTick: null,
         // 1.8.2：焦点监听是否已挂上（启动、重新上屏都会调 startTopmostWatch，靠它避免重复挂）。
         focusBound: false,
+        // 完全鼠标穿透（手动开启或全屏自动触发）与 Windows 全屏监听子进程。
+        fullPassthrough: false,
+        otherAppFullscreen: false,
+        fullscreenProc: null,
+        fullscreenTopmostTimer: null,
         // 正在 new 悬浮窗歌词窗口：构造期会同步触发 browser-window-created，用它把自己排除掉。
         creatingPopup: false,
     };
@@ -4814,30 +4868,40 @@ module.exports = function activate(api) {
         trouble.lastError = '';
         trouble.lastWarnAt = 0;
     };
-    const reassertTopmost = () => {
-        // 1.8.4：改成「永远置顶」——用户要求无论锁定与否都保持顶置，不再跟随设置开关。
-        // 每秒重申一次置顶 + 强制重绘：moveTop() 是 SWP_NOACTIVATE（不抢焦点、不改尺寸），
-        // 重绘是给透明分层窗口补帧（被完全遮挡期间 DWM 可能停更，露出来会显示旧画面）。
-        // 独占全屏（D3D exclusive）绕开合成器，任何窗口都盖不上去 —— 那种情况只能让路。
+    const reassertTopmost = (options) => {
+        // 智能按需置顶：
+        // 日常轮询与普通切窗不再无条件 moveTop() / invalidate()，避免 DWM 分层透明重合成闪烁
+        // 以及每 1 秒抢占输入法候选框 / 右键菜单 Z-order；
+        // 仅当 isAlwaysOnTop() 确实丢失，或显式传入 forceMoveTop（如检测到全屏应用激活）时才补顶。
+        const forceMoveTop = Boolean(options && options.forceMoveTop);
+        const shouldRepaint = Boolean(options && options.repaint);
         for (const target of [state.win, state.popup]) {
             if (!target || target.isDestroyed() || !target.isVisible()) continue;
             const key = target === state.popup ? 'popup' : 'win';
             let error = null;
-            try {
-                if (!target.isAlwaysOnTop()) target.setAlwaysOnTop(true);
-                target.moveTop();
-            } catch (failure) {
-                // 单个窗口失败不影响另一个窗口，但要记下来（1.9.2）。
-                error = failure;
-            }
             let onTop = false;
             try {
                 onTop = target.isAlwaysOnTop();
             } catch (failure) {
-                error = error || failure;
+                error = failure;
+            }
+            const lostTopmost = !onTop;
+            if (lostTopmost) {
+                try {
+                    target.setAlwaysOnTop(true, 'screen-saver');
+                    target.moveTop();
+                    onTop = target.isAlwaysOnTop();
+                } catch (failure) {
+                    error = error || failure;
+                }
+            } else if (forceMoveTop) {
+                try {
+                    target.moveTop();
+                } catch (failure) {
+                    error = error || failure;
+                }
             }
             // 1.9.2：复核不过就做一次「硬重设」——先取消置顶再重新置顶，让 Windows 重写一遍 WS_EX_TOPMOST。
-            // 被全屏应用的顶层窗口压过之后、或窗口刚重建时，这一步比单纯重复 setAlwaysOnTop(true) 有效。
             if (!onTop) {
                 try {
                     target.setAlwaysOnTop(false);
@@ -4850,7 +4914,189 @@ module.exports = function activate(api) {
             }
             if (onTop) clearTopmostTrouble(key);
             else reportTopmostTrouble(key, error, onTop);
-            nudgeRepaintFor(target);
+            if (lostTopmost || shouldRepaint) nudgeRepaintFor(target);
+        }
+    };
+
+    const isFullPassthroughActive = () => Boolean(
+        (state.config.shared && state.config.shared.fullClickThrough === true)
+        || (state.config.shared
+            && state.config.shared.autoFullClickThroughOnFullscreen === true
+            && state.otherAppFullscreen === true),
+    );
+
+    const sendFullPassthroughToWindows = (active) => {
+        for (const target of [state.win, state.popup]) {
+            if (!target || target.isDestroyed()) continue;
+            try {
+                target.webContents.send(IPC_FULL_PASSTHROUGH, active);
+            } catch (error) {
+                // 页面未就绪或已销毁，did-finish-load 会补发。
+            }
+        }
+    };
+
+    const syncFullPassthrough = (force = false) => {
+        const active = isFullPassthroughActive();
+        if (!force && active === state.fullPassthrough) return active;
+        state.fullPassthrough = active;
+        sendFullPassthroughToWindows(active);
+        if (state.hoverTick) {
+            try {
+                state.hoverTick();
+            } catch (error) {
+                // 忽略单次同步异常
+            }
+        }
+        try {
+            popupHoverStep();
+        } catch (error) {
+            // popup 尚未创建或已销毁时忽略
+        }
+        api.log.info(LOG_PREFIX + ' 完全鼠标穿透状态更新', JSON.stringify({
+            active,
+            manual: Boolean(state.config.shared && state.config.shared.fullClickThrough),
+            autoOnFullscreen: Boolean(state.config.shared && state.config.shared.autoFullClickThroughOnFullscreen),
+            otherAppFullscreen: state.otherAppFullscreen,
+        }));
+        return active;
+    };
+
+    const stopFullscreenWatch = () => {
+        if (state.fullscreenTopmostTimer) {
+            clearTimeout(state.fullscreenTopmostTimer);
+            state.fullscreenTopmostTimer = null;
+        }
+        if (state.fullscreenProc) {
+            try {
+                state.fullscreenProc.kill();
+            } catch (error) {
+                // 忽略已退出进程
+            }
+            state.fullscreenProc = null;
+        }
+        state.otherAppFullscreen = false;
+    };
+
+    /**
+     * Windows 全屏应用检测（排除 Folia 自身、桌面与任务栏）：
+     * 单一常驻隐藏 PowerShell/C# 监听进程，每 500ms 轮询一次，仅在全屏状态变化时输出 1/0；
+     * 同时用于「全屏应用时自动开启完全鼠标穿透」以及「无边框全屏激活时按需补顶」。
+     */
+    const startFullscreenWatch = () => {
+        if (process.platform !== 'win32' || state.disposed || state.fullscreenProc) return;
+        const psScript = [
+            '$ErrorActionPreference = "SilentlyContinue"',
+            '$selfPid = ' + String(process.pid),
+            '$code = @"',
+            'using System;',
+            'using System.Text;',
+            'using System.Diagnostics;',
+            'using System.Threading;',
+            'using System.Runtime.InteropServices;',
+            'public class FsWatch {',
+            '  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }',
+            '  [StructLayout(LayoutKind.Sequential)] public struct MONITORINFO { public int cbSize; public RECT rcMonitor; public RECT rcWork; public uint dwFlags; }',
+            '  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();',
+            '  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);',
+            '  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);',
+            '  [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr h);',
+            '  [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int idx);',
+            '  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);',
+            '  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);',
+            '  [DllImport("user32.dll")] public static extern IntPtr MonitorFromWindow(IntPtr h, uint flags);',
+            '  [DllImport("user32.dll")] public static extern bool GetMonitorInfo(IntPtr m, ref MONITORINFO mi);',
+            '  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder sb, int max);',
+            '  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder sb, int max);',
+            '  [DllImport("shell32.dll")] public static extern int SHQueryUserNotificationState(out int state);',
+            '  static bool IsExcluded(string cls, string title) {',
+            '    if (cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd" || cls == "NotifyIconOverflowWindow" || cls == "DV2ControlHost") return true;',
+            '    if (cls == "Windows.UI.Core.CoreWindow" && (title == "Microsoft Text Input Application" || title == "Start" || title == "Search" || title == "Windows Default Lock Screen")) return true;',
+            '    return false;',
+            '  }',
+            '  static bool Check(uint selfPid) {',
+            '    IntPtr fg = GetForegroundWindow();',
+            '    if (fg == IntPtr.Zero || !IsWindowVisible(fg) || IsIconic(fg)) return false;',
+            '    uint pid = 0; GetWindowThreadProcessId(fg, out pid);',
+            '    if (pid == 0 || pid == selfPid) return false;',
+            '    var cb = new StringBuilder(128); GetClassName(fg, cb, 128);',
+            '    var tb = new StringBuilder(128); GetWindowText(fg, tb, 128);',
+            '    if (IsExcluded(cb.ToString(), tb.ToString())) return false;',
+            '    int qState = 0;',
+            '    if (SHQueryUserNotificationState(out qState) == 0 && (qState == 3 || qState == 4)) return true;',
+            '    RECT r; if (!GetWindowRect(fg, out r)) return false;',
+            '    IntPtr mon = MonitorFromWindow(fg, 2);',
+            '    if (mon == IntPtr.Zero) return false;',
+            '    MONITORINFO mi = new MONITORINFO(); mi.cbSize = Marshal.SizeOf(typeof(MONITORINFO));',
+            '    if (!GetMonitorInfo(mon, ref mi)) return false;',
+            '    bool covers = r.Left <= mi.rcMonitor.Left && r.Top <= mi.rcMonitor.Top && r.Right >= mi.rcMonitor.Right && r.Bottom >= mi.rcMonitor.Bottom;',
+            '    if (!covers) return false;',
+            '    int style = GetWindowLong(fg, -16);',
+            '    bool hasCaption = (style & 0x00C00000) == 0x00C00000;',
+            '    if (IsZoomed(fg) && hasCaption) return false;',
+            '    return true;',
+            '  }',
+            '  public static void Run(uint selfPid) {',
+            '    int last = -1;',
+            '    while (true) {',
+            '      try { if (Process.GetProcessById((int)selfPid).HasExited) break; } catch { break; }',
+            '      int cur = Check(selfPid) ? 1 : 0;',
+            '      if (cur != last) { Console.WriteLine(cur); Console.Out.Flush(); last = cur; }',
+            '      Thread.Sleep(500);',
+            '    }',
+            '  }',
+            '}',
+            '"@',
+            'Add-Type -TypeDefinition $code',
+            '[FsWatch]::Run([uint32]$selfPid)',
+        ].join('\n');
+        try {
+            const child = spawn('powershell.exe', [
+                '-NoProfile',
+                '-NonInteractive',
+                '-WindowStyle', 'Hidden',
+                '-Command', psScript,
+            ], {
+                stdio: ['ignore', 'pipe', 'ignore'],
+                windowsHide: true,
+            });
+            state.fullscreenProc = child;
+            let buf = '';
+            child.stdout.on('data', (chunk) => {
+                if (state.disposed || state.fullscreenProc !== child) return;
+                buf += String(chunk);
+                const lines = buf.split(/\r?\n/);
+                buf = lines.pop() || '';
+                for (const rawLine of lines) {
+                    const trimmed = rawLine.trim();
+                    if (trimmed !== '0' && trimmed !== '1') continue;
+                    const nextFullscreen = trimmed === '1';
+                    if (nextFullscreen === state.otherAppFullscreen) continue;
+                    state.otherAppFullscreen = nextFullscreen;
+                    syncFullPassthrough();
+                    if (nextFullscreen) {
+                        // 无边框全屏应用刚激活时可能会把自己提到 HWND_TOPMOST 顶层，这里按需补顶一次。
+                        reassertTopmost({ forceMoveTop: true, repaint: true });
+                        if (state.fullscreenTopmostTimer) clearTimeout(state.fullscreenTopmostTimer);
+                        state.fullscreenTopmostTimer = setTimeout(() => {
+                            state.fullscreenTopmostTimer = null;
+                            if (!state.disposed && state.otherAppFullscreen) {
+                                reassertTopmost({ forceMoveTop: true, repaint: false });
+                            }
+                        }, 350);
+                    }
+                }
+            });
+            child.on('exit', () => {
+                if (state.fullscreenProc === child) state.fullscreenProc = null;
+            });
+            child.on('error', (error) => {
+                if (state.fullscreenProc === child) state.fullscreenProc = null;
+                api.log.warn(LOG_PREFIX + ' 全屏监听子进程启动失败', error);
+            });
+        } catch (error) {
+            state.fullscreenProc = null;
+            api.log.warn(LOG_PREFIX + ' 无法启动全屏监听', error);
         }
     };
 
@@ -4970,8 +5216,6 @@ module.exports = function activate(api) {
                 lastIgnore = ignore;
                 // 页面自己设过的那笔账已经被这次设置覆盖掉了。
                 state.ignoreHint = null;
-                // 穿透状态切换会让窗口的命中区域重算，顺手要求重绘，避免合成面停在旧帧。
-                nudgeWidgetRepaint();
             } catch (error) {
                 lastIgnore = null;
             }
@@ -4984,35 +5228,41 @@ module.exports = function activate(api) {
             let hover = false;
             let overPin = false;
             try {
-                const point = screen.getCursorScreenPoint();
-                // 用内容区矩形算命中：页面报上来的按钮坐标是相对内容区的 CSS 像素，两者同源。
-                const bounds = widgetWindow.getContentBounds();
-                hover = widgetWindow.isVisible()
-                    && point.x >= bounds.x && point.x < bounds.x + bounds.width
-                    && point.y >= bounds.y && point.y < bounds.y + bounds.height;
-                // 部分点击穿透：固定状态整窗不吃鼠标，只有解锁按钮那块恢复可点。
-                // 1.8.4：页面没来得及上报按钮矩形（切形态后页面刚显示、或上报丢了）时，
-                // 以前会退化成「整窗可点」= 用户以为「穿透没用」。现在用一个保守兜底矩形
-                // （控制条正中、解锁键所在的那一块），保证固定态永远能穿透、也永远解得开锁。
-                const reported = state.pinRect;
-                const rect = reported || {
-                    x: Math.round(bounds.width / 2) - 48,
-                    y: 0,
-                    width: 96,
-                    height: 58,
-                };
-                if (hover) {
-                    const left = bounds.x + rect.x - PIN_HIT_PADDING;
-                    const top = bounds.y + rect.y - PIN_HIT_PADDING;
-                    overPin = point.x >= left && point.x < left + rect.width + PIN_HIT_PADDING * 2
-                        && point.y >= top && point.y < top + rect.height + PIN_HIT_PADDING * 2;
+                if (isFullPassthroughActive()) {
+                    // 完全鼠标穿透：整窗彻底忽略鼠标，不触发悬停、不露「取消锁定」按钮。
+                    setIgnore(true);
+                    failCount = 0;
+                } else {
+                    const point = screen.getCursorScreenPoint();
+                    // 用内容区矩形算命中：页面报上来的按钮坐标是相对内容区的 CSS 像素，两者同源。
+                    const bounds = widgetWindow.getContentBounds();
+                    hover = widgetWindow.isVisible()
+                        && point.x >= bounds.x && point.x < bounds.x + bounds.width
+                        && point.y >= bounds.y && point.y < bounds.y + bounds.height;
+                    // 部分点击穿透：固定状态整窗不吃鼠标，只有解锁按钮那块恢复可点。
+                    // 1.8.4：页面没来得及上报按钮矩形（切形态后页面刚显示、或上报丢了）时，
+                    // 以前会退化成「整窗可点」= 用户以为「穿透没用」。现在用一个保守兜底矩形
+                    // （控制条正中、解锁键所在的那一块），保证固定态永远能穿透、也永远解得开锁。
+                    const reported = state.pinRect;
+                    const rect = reported || {
+                        x: Math.round(bounds.width / 2) - 48,
+                        y: 0,
+                        width: 96,
+                        height: 58,
+                    };
+                    if (hover) {
+                        const left = bounds.x + rect.x - PIN_HIT_PADDING;
+                        const top = bounds.y + rect.y - PIN_HIT_PADDING;
+                        overPin = point.x >= left && point.x < left + rect.width + PIN_HIT_PADDING * 2
+                            && point.y >= top && point.y < top + rect.height + PIN_HIT_PADDING * 2;
+                    }
+                    // 1.5.2：窗口没上屏时（显示握手中）整窗忽略鼠标——它随时可能露出来，露出来也不能吃点击。
+                    // 页面已经自己设过穿透（ignore-hint）时这一帧跳过，不用多等一次轮询。
+                    const wantIgnore = !widgetWindow.isVisible() || (state.pinned && !overPin);
+                    const pageAlreadySet = !widgetWindow.isVisible() && state.ignoreHint === true;
+                    setIgnore(pageAlreadySet ? null : wantIgnore);
+                    failCount = 0;
                 }
-                // 1.5.2：窗口没上屏时（显示握手中）整窗忽略鼠标——它随时可能露出来，露出来也不能吃点击。
-                // 页面已经自己设过穿透（ignore-hint）时这一帧跳过，不用多等一次轮询。
-                const wantIgnore = !widgetWindow.isVisible() || (state.pinned && !overPin);
-                const pageAlreadySet = !widgetWindow.isVisible() && state.ignoreHint === true;
-                setIgnore(pageAlreadySet ? null : wantIgnore);
-                failCount = 0;
             } catch (error) {
                 // 单次异常（显示器热插拔、会话切换、销毁竞态）不能让窗口卡在「整窗穿透」里出不来：
                 // 先 fail-open 把窗口恢复成可点、并让页面把解锁按钮显出来，再继续轮询。
@@ -5217,6 +5467,7 @@ module.exports = function activate(api) {
             state.pinned = !!(state.persisted && state.persisted.pinned);
             state.pinRect = null;
             widgetWindow.webContents.send(IPC_PINNED, state.pinned);
+            widgetWindow.webContents.send(IPC_FULL_PASSTHROUGH, isFullPassthroughActive());
             // 恢复上次的排版选择（不存在或不合法时页面保持默认的 text）。
             // 老存档里的 full（三行排版）映射成 roman，不然升级后排版会静默退回「只原文」。
             const savedLayout = state.persisted
@@ -5442,6 +5693,12 @@ module.exports = function activate(api) {
         const popup = popupAlive();
         if (!popup || state.surface !== SURFACE_POPUP || !popup.isVisible() || !state.widgetOpen) {
             setPopupIgnore(false);
+            reportPopupPointer(false);
+            reportPopupHover(false);
+            return;
+        }
+        if (isFullPassthroughActive()) {
+            setPopupIgnore(true);
             reportPopupPointer(false);
             reportPopupHover(false);
             return;
@@ -5699,6 +5956,11 @@ module.exports = function activate(api) {
             if (state.lastPayload) popup.webContents.send(IPC_DATA, state.lastPayload);
             sendPopupPinned();
             sendPopupDesktop();
+            try {
+                popup.webContents.send(IPC_FULL_PASSTHROUGH, isFullPassthroughActive());
+            } catch (error) {
+                // 忽略
+            }
             try {
                 popup.webContents.send(IPC_POPUP_LAYOUT, state.popupLayout);
             } catch (error) {
@@ -6201,12 +6463,9 @@ module.exports = function activate(api) {
         // 固定状态决定整窗是否忽略鼠标，改了要立刻重算一次，别等下一次轮询（最多 80ms）。
         state.pinned = value === true;
         if (state.hoverTick) state.hoverTick();
-        // 固定/解锁之后立刻补一帧重绘：老版本在真机上「点固定键窗口就消失」，
-        // 现象更像合成面没刷新而不是窗口被关掉（日志里没有任何隐藏/销毁记录）。
+        // 固定/解锁之后按需确保置顶（不再无条件强制 invalidate 闪帧）。
         const wasOnTop = state.win.isAlwaysOnTop();
         const wasVisible = state.win.isVisible();
-        nudgeWidgetRepaint();
-        // 1.8.2：顺手立刻重申一次置顶（原来是等每秒的周期 tick，最多要等 1 秒）。
         reassertTopmost();
         // 1.8.2：把现场记进日志。真机上「点固定键窗口消失」有两条互斥的可能——
         // ①合成面没刷新（窗口还在、还置顶，只是不画）②窗口被别的置顶窗口压住 / 被隐藏。
@@ -6467,6 +6726,7 @@ module.exports = function activate(api) {
         applyWindowSize();
         sendConfigToWindow();
         syncAutoHideDesktop();
+        syncFullPassthrough();
         api.log.info(
             LOG_PREFIX + ' 配置已更新',
             JSON.stringify({ shared: next.shared, desktop: next.desktop }),
@@ -6563,6 +6823,7 @@ module.exports = function activate(api) {
         }
         // 1.5.1：停用时不留下「等握手」的计时器，否则 300ms 后会去 show 一个已销毁的窗口。
         cancelShownWait();
+        stopFullscreenWatch();
         // 1.8.2：停掉每秒「重申置顶 + 重绘」的定时器与焦点监听。
         // （1.7.14 这段清理被放错到了 showWidgetWindow 里，导致窗口每显示一次就永久失去置顶重申。）
         try {
@@ -6629,8 +6890,9 @@ module.exports = function activate(api) {
         // 1.7.0：形态与桌面（穿透）模式也各推一次，播放条按钮靠它们高亮。
         reportSurface(true);
         reportPopupDesktop(true);
-        // 1.7.14：每秒重申置顶 + 重绘；1.8.2 起焦点监听也由它一起登记（见 startTopmostWatch）。
+        // 智能按需置顶检查 + Windows 全屏应用监听（用于自动完全穿透与全屏按需补顶）。
         startTopmostWatch();
+        startFullscreenWatch();
         // 1.5.1：入口（重新）建起来就要配置。这条覆盖「主进程重载、client 没重跑」和
         // 「页面比 client 先加载完所以那次要早了」两种情况；client 侧做了合并，重复要不会抖动。
         requestConfigFromClient();

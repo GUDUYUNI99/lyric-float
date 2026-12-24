@@ -1688,6 +1688,28 @@ const buildSettingsSection = () => ({
             group: L('通用', 'Shared'),
             defaultValue: false,
         },
+        {
+            key: 'fullClickThrough',
+            type: 'boolean',
+            label: L('完全鼠标穿透', 'Full mouse click-through'),
+            description: L(
+                '开启后桌面歌词与悬浮窗歌词均完全穿透鼠标，且悬停时不显示「取消锁定 / 退出穿透」按钮；可在设置或命令面板中关闭。',
+                'Makes both desktop and popup lyrics fully click-through and hides the unlock/exit button on hover; turn off in settings or the command palette.',
+            ),
+            group: L('通用', 'Shared'),
+            defaultValue: false,
+        },
+        {
+            key: 'autoFullClickThroughOnFullscreen',
+            type: 'boolean',
+            label: L('全屏应用时自动完全穿透', 'Auto full click-through in fullscreen apps'),
+            description: L(
+                '检测到其他应用（游戏、浏览器/视频全屏等，排除 Folia 自身）处于全屏状态时，自动开启完全鼠标穿透；退出全屏后自动恢复。',
+                'Automatically enables full mouse click-through while another app (game, browser/video fullscreen, excluding Folia itself) is fullscreen, and restores when it exits.',
+            ),
+            group: L('通用', 'Shared'),
+            defaultValue: false,
+        },
         // 1.8.4：1.7.14 的「全屏窗口下保持置顶」开关已取消 —— 桌面歌词 / 悬浮窗现在恒定置顶，
         // 每秒重申一次（见 main.cjs 的 reassertTopmost）。留着开关只会让人以为关掉还能退出置顶层。
         {
@@ -1747,6 +1769,8 @@ const readConfigFromHandle = (handle) => {
             border: values.border !== false,
             pausedDim: values.pausedDim === true,
             backdrop: values.backdrop === true,
+            fullClickThrough: values.fullClickThrough === true,
+            autoFullClickThroughOnFullscreen: values.autoFullClickThroughOnFullscreen === true,
             // 1.8.1 逐字染色：默认关，只有明确 true 才开；平滑过渡与主题色/情绪词默认开，只有明确 false 才关。
             followThemeColor: values.followThemeColor !== false,
             emotionColoring: values.emotionColoring !== false,
@@ -1938,6 +1962,26 @@ const registerWidgetCommands = (folium, settings) => {
         ),
         keywords: ['歌词', '穿透', '桌面模式', 'desktop', 'click-through'],
         run: () => callMain(RPC_TOGGLE_DESKTOP_MODE),
+    });
+    add({
+        id: 'lyric-float-full-passthrough',
+        label: L('歌词窗口：切换完全鼠标穿透', 'Lyric window: toggle full click-through'),
+        description: L(
+            '完全穿透鼠标且隐藏「取消锁定 / 退出穿透」按钮；再执行一次关闭。',
+            'Full mouse click-through with unlock/exit buttons hidden; run again to turn off.',
+        ),
+        keywords: ['歌词', '穿透', '完全穿透', '鼠标穿透', 'passthrough', 'click-through'],
+        run: () => {
+            if (!settings || !settings.handle || !settings.handle.settings) return undefined;
+            const current = readConfigFromHandle(settings.handle);
+            const next = !(current && current.shared && current.shared.fullClickThrough === true);
+            try {
+                return settings.handle.settings.set({ fullClickThrough: next });
+            } catch (error) {
+                folium.log.warn('[lyric-float] 切换完全鼠标穿透失败', error);
+                return Promise.reject(error);
+            }
+        },
     });
     add({
         id: 'lyric-float-font-up',
